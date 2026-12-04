@@ -608,7 +608,7 @@ h1 {
 }
 .quick-row {
   display:grid;
-  grid-template-columns:95px 1fr auto;
+  grid-template-columns:minmax(100px, 23%) minmax(0,1fr) auto;
   align-items:start;
   gap:15px;
   border:1px solid var(--line);
@@ -619,6 +619,7 @@ h1 {
   min-width:0
 }
 .quick-symbol {
+  overflow-wrap:anywhere;
   font:700 18px var(--mono);
   margin-bottom:8px
 }

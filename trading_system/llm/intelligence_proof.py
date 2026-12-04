@@ -8,6 +8,8 @@ No provider, source adapter or model may open a network connection here.
 """
 from __future__ import annotations
 
+from ..recommendation_scope import frozen_watch_slots
+
 from dataclasses import asdict, replace
 import ast
 from datetime import date, datetime, timedelta
@@ -94,6 +96,8 @@ def frozen_clean_format_contract(run):
     stage = "clean.llm_semantic"
     content = read_bytes(Path(run), "source/trading_system/llm/intelligence_required.py")
     observed = hashlib.sha256(content).hexdigest()
+    if observed == "b101fc394a0f74e90b60064856f16f7e41344e469bdb84040db95fdd7a1ef980":
+        return "typed-clean-keyed-inline/v1"
     if observed == LEGACY_CLEAN_SOURCE_SHA256:
         return semantic.LEGACY_CLEAN_FORMAT_CONTRACT
     if observed in {SUMMARY_CLEAN_SOURCE_SHA256, SNAPSHOT_ONLY_SUMMARY_CLEAN_SOURCE_SHA256}:
@@ -1411,7 +1415,7 @@ def _verify_decision(replay, cleaned, frontier, bundle, market, result):
     _same(inputs["assessment"], replay.assessment, stage)
     picks = {pick["ticker"]: pick for pick in inputs["picks"]}
     approved = list(picks)
-    watch = [row for row in inputs["watchlist"] if row["ticker"] not in picks][:5]
+    watch = [row for row in inputs["watchlist"] if row["ticker"] not in picks][:frozen_watch_slots(replay.run, picks)]
     symbols = approved + [row["ticker"] for row in watch]
     # Entry and watch facts cannot introduce an unresearched late scanner result.
     if not set(symbols) <= set(frontier["symbols"]):

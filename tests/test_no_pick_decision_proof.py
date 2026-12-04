@@ -13,7 +13,7 @@ from trading_system.llm.intelligence_proof import _verify_decision
 
 @pytest.mark.parametrize("action", ["WAIT", "AVOID"])
 @pytest.mark.parametrize("rationale", [None, "malformed"])
-def test_no_pick_workstore_decision_replays_sealed_rationale(monkeypatch, action, rationale):
+def test_no_pick_workstore_decision_replays_sealed_rationale(tmp_path, monkeypatch, action, rationale):
     stage = "decision.debate"
     date = "2026-11-05"
     assessment = {"run_date": date, "market_timezone": "America/New_York"}
@@ -38,6 +38,7 @@ def test_no_pick_workstore_decision_replays_sealed_rationale(monkeypatch, action
                "layer4.risk": {"picks": [], "action": action, "rejections": [],
                                "pick_rationale": rationale}, stage: decision}
     replay = SimpleNamespace(
+        run=tmp_path,  # This historical run predates the ten-stock source snapshot.
         inputs={stage: bound, "layer4.risk": {"trade_date": date}},
         value=outputs.__getitem__, assessment=assessment,
         cutoff=datetime(2026, 11, 5, 21, 30, tzinfo=timezone.utc),

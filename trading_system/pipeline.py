@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+from .recommendation_scope import watch_slots
+from .recommendation_history import close_series
+
 import logging
 import time
 from datetime import datetime
@@ -1063,7 +1066,7 @@ def run_pipeline(
     if required:
         approved_symbols = [pick.ticker for pick in picks]
         decision_symbols = approved_symbols + [candidate.ticker for candidate in context.get("watchlist", [])
-                                               if candidate.ticker not in approved_symbols][:5]
+                                               if candidate.ticker not in approved_symbols][:watch_slots(approved_symbols)]
         decision_asof = semantic.market_asof(market_data, decision_symbols, assessment)
         decision_market_evidence = semantic.market_snapshots(market_data, decision_symbols, assessment)
     with tracer.step("decision.debate", {"enabled": config.DEBATE_ENABLED, "picks": picks,
@@ -1169,6 +1172,8 @@ def run_pipeline(
             raw={
                 **({"run_id": execution.run_id}
                    if getattr(execution, "research_work_policy", None) else {}),
+                "selection_price_window": {s: close_series(frame.tail(32), trade_date)
+                                           for s, frame in stock_data.items() if frame is not None},
                 "scan_stats": context.get("scan_stats", {}),
                 "elapsed_s": round(time.time() - started, 1),
                 "universe_mode": universe_mode,
