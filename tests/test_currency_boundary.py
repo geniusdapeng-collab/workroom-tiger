@@ -197,6 +197,9 @@ def test_daily_keeps_research_success_but_never_writes_accounting(tmp_path, monk
     result = _result(market)
     result.watchlist = [StockCandidate(ticker="0700.HK" if market == "hk" else "600519.SS",
                                       price=100, stop_price=95, tss_final=8)]
+    from trading_system.recommendation_history import sessions
+    closes = {day: 100.0 for day in sessions(result.trade_date, market, -1)}
+    result.raw["selection_price_window"] = {result.watchlist[0].ticker: closes}
     monkeypatch.setattr(cli, "run_pipeline", lambda **_: result)
     monkeypatch.setattr(providers, "get_provider", lambda *_: SimpleNamespace(synthetic=False))
     monkeypatch.setattr(state, "purge_run_state", lambda: {})
