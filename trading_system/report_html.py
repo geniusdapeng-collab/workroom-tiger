@@ -28,6 +28,7 @@ from .report import (
     report_research_status, research_security_fields, research_source_anchor,
     research_source_html, research_status_notes,
 )
+from .selection_opinions import METHOD, selection_opinions
 from .research_status import AXIS_LABELS, GATE_LABELS, GATE_STATES, state_label
 
 try:  # AI 生成美术资源（老虎全球资产管理头图 / 产业链主题产品图，内嵌 base64，零外链）
@@ -2711,6 +2712,21 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     P.append(f"<div class='tape-wrap'><div class='tape'>{tape_html}{tape_html}</div></div>")
     P.append("</div></div>")  # /hero-inner /hero
     P.append("<div id='tab-daily'>")
+    opinions = selection_opinions(r, research_status, model_instructions(raw))
+    P.append("<section id='selection-opinions' aria-labelledby='selection-heading'>"
+             "<h2 id='selection-heading'>本期选股与买入意见</h2>"
+             f"<p>{_esc(METHOD)}</p>")
+    if not opinions:
+        P.append("<p>本期记录未列出观察标的或纸面买入计划。</p>")
+    for row in opinions:
+        opinion = "建议买入（纸面计划）" if row["buy"] else "暂不建议买入"
+        P.append(f"<article class='card'><h3>{_esc(row['symbol'])}</h3>"
+                 f"<p><b>为什么入选</b>　{_esc(row['selection'])}</p>"
+                 f"<p><b>系统意见 · {opinion}</b>　{_esc(row['reason'])}</p>")
+        if row["condition"]:
+            P.append(f"<details><summary>复核条件</summary><p>{_esc(row['condition'])}</p></details>")
+        P.append("</article>")
+    P.append("</section>")
     if research_status is not None:
         P.append(_research_overview(research_status))
 
