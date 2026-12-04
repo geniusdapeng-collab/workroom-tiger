@@ -424,7 +424,8 @@ def _daily_strict(args, provider, execution) -> DailyRunResult:
 
     from trading_system.recommendation_history import update as update_recommendations
     with execution.step("report.final_json", {"result": result}) as stage:
-        update_recommendations(result, paths.reports_dir, settle_provider, run=paths.work_dir.parent)
+        update_recommendations(result, paths.reports_dir, settle_provider,
+                               run=paths.work_dir.parent if execution.account_version_before else None)
         json_path = execution.call_io("report.to_json", {"result": result, "out_dir": paths.reports_dir},
                                      lambda: to_json(result, str(paths.reports_dir), strict=True))
         stage.output(read_file(json_path))

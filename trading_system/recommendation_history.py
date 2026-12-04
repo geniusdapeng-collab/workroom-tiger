@@ -53,8 +53,12 @@ def prior_public_cohorts(run, recent):
 
     cohorts = {}
     current = read_json_strict(run / "admission.json").get("parent")
+    seen = set()
     while current:
         run_id = current["run_id"]
+        if run_id in seen:
+            raise ValueError("Cycle in historical run receipts")
+        seen.add(run_id)
         if not re.fullmatch(r"run-[a-f0-9]{32}", run_id):
             raise ValueError("Invalid historical run identity")
         root = run.parent / run_id

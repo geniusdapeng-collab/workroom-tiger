@@ -47,6 +47,7 @@
       }
     }
     result.append(chart(days, closes, marked));
+    result.append(node('small', '腾讯证券行情，单位美元。涨跌按同一收盘价序列计算。'));
     return result;
   };
 })();
