@@ -6,6 +6,8 @@ Every scoring input is frozen before the deterministic decision chain starts.
 """
 from __future__ import annotations
 
+from ..recommendation_scope import watch_slots
+
 from dataclasses import asdict
 from datetime import datetime, time
 import hashlib
@@ -588,7 +590,7 @@ def decision(llm, context, docs, account_usd):
     if acquisition is None or acquisition.bundle is None:
         _fail("Final semantic decision requires a frozen intelligence bundle")
     approved = {pick.ticker: pick for pick in context.get("picks", [])}
-    watch = [row for row in context.get("watchlist", []) if row.ticker not in approved][:5]
+    watch = [row for row in context.get("watchlist", []) if row.ticker not in approved][:watch_slots(approved)]
     symbols = [*approved, *(row.ticker for row in watch)]
     assessment = assessment_context(llm.execution)
     market = market_snapshots(context["market_data"], symbols, assessment)

@@ -271,7 +271,7 @@
     for (const item of [...positions].sort((a, b) => b.weight - a.weight)) {
       const row = element("tr");
       const asset = element("td");
-      asset.append(element("span", "asset-symbol", item.symbol), element("span", "asset-name", item.name || item.symbol));
+      asset.append(element("span", "asset-symbol", item.symbol), element("span", "asset-name", window.tigerStockDirectory?.[item.symbol]?.join(" · ") || item.name || item.symbol));
       const price = element("td", "numeric", money(item.price));
       price.append(element("span", "price-subvalue", `成本 ${money(item.avgCost)}`));
       const weightCell = element("td", "numeric");
@@ -394,7 +394,7 @@
       article.dataset.panel = item.symbol;
       const header = element("div", "instruction-entry-head");
       const identity = element("div", "instruction-symbol");
-      identity.append(element("span", `action-badge action-${item.action}`, ACTION_NAMES[item.action]), element("h4", "", item.symbol));
+      identity.append(element("span", `action-badge action-${item.action}`, ACTION_NAMES[item.action]), element("h4", "", stockLabel(item.symbol)));
       header.append(identity, element("span", "instruction-target", `目标仓位 ${percent(item.target_weight * 100)}`));
       article.append(header, element("p", "instruction-headline", item.action_summary));
       if (expired) article.append(element("p", "instruction-expired-note", "已过明确有效期 · 等待新指令"));
@@ -406,7 +406,7 @@
 
       const market = item.market_evidence[0];
       const provenance = element("div", "instruction-market-evidence");
-      provenance.append(element("h5", "", "行情依据"), element("p", "instruction-market-facts", `${market.symbol} · ${market.as_of} 交易日 · 收盘 ${MARKET_PRICE.format(market.close)}`));
+      provenance.append(element("h5", "", "行情依据"), element("p", "instruction-market-facts", `${stockLabel(market.symbol)} · ${market.as_of} 交易日 · 收盘 ${MARKET_PRICE.format(market.close)}`));
       provenance.append(element("p", "instruction-market-note", "模型本轮引用的已冻结行情快照，非实时价格。"));
       provenance.append(element("p", "instruction-news-note", item.sources.length ? `公司新闻引用 ${item.sources.length} 篇 · 可展开下方来源查看` : "本条未引用公司新闻"));
       article.append(provenance);
@@ -418,6 +418,7 @@
         metrics.append(metric);
       }
       article.append(metrics);
+      if (window.tigerStockChart) article.append(window.tigerStockChart(dashboard?.recommendationHistory, research.dataAsOf, item.symbol, false));
       addInstructionReason(article, "执行办法", item.entry_condition, "instruction-execution");
       addInstructionReason(article, "何时撤销 / 离场", item.invalidation, "instruction-invalidation");
       addInstructionReason(article, "主要风险", item.risk_note, "instruction-risk");
@@ -470,9 +471,16 @@
       entry.append(element("summary", "", `${dateTime(record.asOf)} · ${label}`));
       entry.append(element("p", "historical-summary", typeof record.summary === "string" ? record.summary : "原记录未提供总体说明。"));
       if (!qualification) entry.append(element("p", "historical-qualification", record.modelMode === "disabled" ? "这条历史运行没有启用模型，不作为本轮交易指令。" : "这条历史运行没有完整的必需模型执行凭据，不作为本轮交易指令。"));
+      const group = data.recommendationHistory?.cohorts?.[record.dataAsOf];
+      if (window.tigerStockChart && group?.runId === record.runId) {
+        for (const symbol of Object.keys(group.stocks)) {
+          entry.append(element("h4", "", stockLabel(symbol)),
+            window.tigerStockChart(data.recommendationHistory, record.dataAsOf, symbol, true));
+        }
+      }
       for (const decision of record.decisions || []) {
         const note = element("div", "historical-decision");
-        note.append(element("strong", "", `${decision.symbol} · 当时目标 ${percent(decision.targetWeight * 100)}`), element("p", "", decision.thesis));
+        note.append(element("strong", "", `${stockLabel(decision.symbol)} · 当时目标 ${percent(decision.targetWeight * 100)}`), element("p", "", decision.thesis));
         entry.append(note);
       }
       const metadata = element("div", "instruction-identifiers");
@@ -497,7 +505,7 @@
       time.dateTime = item.executedAt;
       const detail = element("small");
       detail.append(time);
-      main.append(element("strong", "", item.symbol), detail);
+      main.append(element("strong", "", stockLabel(item.symbol)), detail);
       const value = element("div", "trade-value", `${number(item.quantity)} 股 × ${money(item.price)}`);
       value.append(element("small", "", `费用 ${money(item.fees)}`));
       article.append(side, main, value);
@@ -672,7 +680,7 @@
     list.replaceChildren(...research.executionDecisions.map((item) => {
       const row = element("article", "quick-row");
       const identity = element("div");
-      identity.append(element("h4", "quick-symbol", item.symbol), element("span", `action-badge action-${item.action}`, ACTION_NAMES[item.action]));
+      identity.append(element("h4", "quick-symbol", stockLabel(item.symbol)), element("span", `action-badge action-${item.action}`, ACTION_NAMES[item.action]));
       const body = element("div", "quick-summary");
       body.append(element("p", "", item.action_summary), element("small", "", `行情 ${item.market_evidence[0].as_of} · 目标 ${percent(item.target_weight * 100)}${expiredAt(item.valid_for) ? " · 已过有效期" : " · 请核对有效范围"}`));
       const button = element("button", "", expiredAt(item.valid_for) ? "复核详情 →" : "查看详情 →");
@@ -724,10 +732,15 @@
     });
   }
 
+  function stockLabel(symbol) {
+    const metadata = window.tigerStockDirectory?.[symbol];
+    return metadata ? [symbol, ...metadata].join(" · ") : symbol + " · 中文名待核实 · 行业待核实";
+  }
+
   function renderStockSelector(decisions) {
     const selector = byId("stock-selector");
     selector.replaceChildren(...decisions.map((item, index) => {
-      const button = element("button", "", item.symbol);
+      const button = element("button", "", stockLabel(item.symbol));
       button.type = "button";
       button.id = `stock-tab-${index}`;
       button.setAttribute("role", "tab");

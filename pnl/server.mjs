@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { isCliEntry } from './lib/cli.mjs';
 import { Ledger, ResearchLedger } from './lib/ledger.mjs';
 import { PnlError, validKey } from './lib/schema.mjs';
+import { openHistory } from './lib/recommendation-history.mjs';
 import { dashboard, publicRecord } from './lib/projection.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -63,7 +64,8 @@ export async function createPnlServer({ dataDir = process.env.TIGER_PNL_DATA_DIR
   if (dataPath === sourceRoot || dataPath.startsWith(`${sourceRoot}${sep}`) || dataPath === publicRoot || dataPath.startsWith(`${publicRoot}${sep}`)) throw new Error('Data directory must be outside the source tree and public static directory');
   const ledger = await Ledger.open(dataPath);
   let researchLedger;
-  try { researchLedger = await ResearchLedger.open(resolve(dataPath, 'research')); }
+  let stockHistory;
+  try { stockHistory = await openHistory(dataPath); researchLedger = await ResearchLedger.open(resolve(dataPath, 'research')); }
   catch (error) { await ledger.close(); throw error; }
   const server = createServer({ maxHeaderSize: 16_384 }, async (request, response) => {
     headers(response);
@@ -81,7 +83,9 @@ export async function createPnlServer({ dataDir = process.env.TIGER_PNL_DATA_DIR
       }
       if (pathname === '/api/public/dashboard') {
         if (request.method !== 'GET') throw new PnlError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
-        json(response, 200, dashboard(ledger.entries, new Date().toISOString(), researchLedger.entries)); return;
+        const data = dashboard(ledger.entries, new Date().toISOString(), researchLedger.entries);
+        if (stockHistory.current.asOf) data.recommendationHistory = stockHistory.current;
+        json(response, 200, data); return;
       }
       if (pathname === '/api/public/records') {
         if (request.method !== 'GET') throw new PnlError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
@@ -128,7 +132,7 @@ export async function createPnlServer({ dataDir = process.env.TIGER_PNL_DATA_DIR
   });
   server.requestTimeout = 15_000; server.headersTimeout = 10_000; server.timeout = 20_000; server.keepAliveTimeout = 5_000; server.maxRequestsPerSocket = 100;
   server.on('clientError', (_error, socket) => { if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); });
-  return { server, ledger, researchLedger, close: async () => {
+  return { server, ledger, researchLedger, refreshHistory: () => stockHistory.refresh(researchLedger.entries.map(e => e.record)), close: async () => {
     let serverError;
     try { if (server.listening) { server.closeIdleConnections(); await new Promise((accept, reject) => server.close(error => error ? reject(error) : accept())); } } catch (error) { serverError = error; }
     const closed = await Promise.allSettled([researchLedger.close(), ledger.close()]);
@@ -144,9 +148,13 @@ async function main() {
   try { await new Promise((accept, reject) => { app.server.once('error', reject); app.server.listen(port, '127.0.0.1', accept); }); }
   catch (error) { await app.close(); throw error; }
   console.log(JSON.stringify({ event: 'listening', host: '127.0.0.1', port, records: app.ledger.entries.length }));
+  const refresh = () => app.refreshHistory().catch(error => console.error(JSON.stringify({ event: 'selection_refresh_failed', reason: error.message })));
+  void refresh();
+  const quoteTimer = setInterval(refresh, 60 * 60 * 1000);
+  quoteTimer.unref();
   let shuttingDown = false;
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
-    if (shuttingDown) return; shuttingDown = true;
+    if (shuttingDown) return; shuttingDown = true; clearInterval(quoteTimer);
     const deadline = setTimeout(() => process.exit(1), 25_000); deadline.unref();
     try { await app.close(); clearTimeout(deadline); process.exit(0); } catch { process.exit(1); }
   });

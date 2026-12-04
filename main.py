@@ -422,7 +422,9 @@ def _daily_strict(args, provider, execution) -> DailyRunResult:
 
         result.raw["research_audit"] = report_audit(paths.work_dir.parent)
 
+    from trading_system.recommendation_history import update as update_recommendations
     with execution.step("report.final_json", {"result": result}) as stage:
+        update_recommendations(result, paths.reports_dir, settle_provider, run=paths.work_dir.parent)
         json_path = execution.call_io("report.to_json", {"result": result, "out_dir": paths.reports_dir},
                                      lambda: to_json(result, str(paths.reports_dir), strict=True))
         stage.output(read_file(json_path))
@@ -564,8 +566,12 @@ def _daily(args, provider, *, execution=None):
             if step["step"] == "review.daily":
                 step.update(status="passthrough", note=exc.policy["reason"])
         log.warning("研究结果保留，交易记账已暂停: %s", exc)
+        from trading_system.recommendation_history import update as update_recommendations
+        update_recommendations(result, args.out, get_provider(provider))
         _research_daily_reports(args, result, exc.policy["reason"])
         return
+    from trading_system.recommendation_history import update as update_recommendations
+    update_recommendations(result, args.out, get_provider(provider))
     result.raw["accounting"] = {**policy, "status": "pending"}
     json_path = to_json(result, args.out)
     md_path = to_markdown(result, args.out)
