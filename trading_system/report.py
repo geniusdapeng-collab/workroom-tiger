@@ -10,6 +10,7 @@ import re
 
 from . import config
 from .data_models import PipelineResult
+from .selection_opinions import METHOD, selection_opinions
 from .research_status import AXIS_LABELS, GATE_LABELS, GATE_STATES, project_research_status, state_label
 
 
@@ -453,6 +454,19 @@ def render_markdown(r: PipelineResult) -> str:
                      f"{mk.get('timezone')} ｜ 结算 {mk.get('settlement')} ｜ "
                      f"{mk.get('limit_note')}）｜ 通道状态: {grad_txt}")
     lines.append("")
+
+    opinions = selection_opinions(r, research_status, instructions)
+    lines.extend(["## 本期选股与买入意见", "", METHOD, ""])
+    if not opinions:
+        lines.extend(["本期记录未列出观察标的或纸面买入计划。", ""])
+    for row in opinions:
+        opinion = "建议买入（纸面计划）" if row["buy"] else "暂不建议买入"
+        lines.extend([f"### {_markdown_text(row['symbol'])}", "",
+                      f"- 为什么入选：{_markdown_text(row['selection'])}",
+                      f"- 系统意见：**{opinion}**。{_markdown_text(row['reason'])}"])
+        if row["condition"]:
+            lines.append(f"- 复核条件：{_markdown_text(row['condition'])}")
+        lines.append("")
 
     # ---- 老板版四行看板（白皮书 §2.7）----
     if research_status is not None:
