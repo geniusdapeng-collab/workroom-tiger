@@ -1,13 +1,15 @@
 """Reader-facing selection reasons and opinions derived from one report's decisions."""
 from __future__ import annotations
 
+from .recommendation_scope import DAILY_RESEARCH_LIMIT
+
 import math
 
 from .data_models import PipelineResult
 
 SETUPS = {"A": "放量突破后回踩确认", "B": "波动收窄后放量启动", "C": "趋势回撤企稳"}
 METHOD = ("先按价格、成交额、历史行情和波动筛选，再比较相对强度、均线和价格形态。"
-          "下列保留本期纸面计划及模型点名的标的，另列精评中已出现入场形态、综合分靠前的最多五只。"
+          "每日研究最多十只。优先列出纸面计划和模型点名标的，余位先比较入场形态，再按综合分排序。"
           "买入意见另按本期风控、研究证据与最终计划判断。是否实际交易由你决定。")
 REASONS = {
     "market_block": "市场风控暂停新开仓", "kill_switch": "市场冲击触发暂停开仓",
@@ -35,7 +37,10 @@ def selection_opinions(result: PipelineResult, status: dict | None, instructions
                   (result.raw.get("rejections") or {}).get("candidates", [])}
     shaped = sorted((c for c in candidates.values() if c.entry_template in SETUPS and _score(c) is not None),
                     key=lambda c: (-c.tss_final, c.ticker))
-    symbols = dict.fromkeys([*plans, *decisions, *(c.ticker for c in shaped[:5])])
+    ranked = sorted((c for c in candidates.values() if _score(c) is not None and _score(c) > 0),
+                    key=lambda c: (-c.tss_final, c.ticker))
+    symbols = list(dict.fromkeys([*plans, *decisions, *(c.ticker for c in shaped),
+                                  *(c.ticker for c in ranked)]))[:DAILY_RESEARCH_LIMIT]
     blocked = any((result.raw.get(k) or {}).get("execution_blocked")
                   for k in ("accounting", "currency_policy"))
     market_closed = result.mrs is not None and not result.mrs.allow_new_positions
@@ -55,6 +60,13 @@ def selection_opinions(result: PipelineResult, status: dict | None, instructions
         score = _score(candidate)
         if score is not None:
             selection.append(f"个股综合分 {score:g}/10。")
+        if candidate:
+            for label, value in (("价格结构", candidate.s_structure), ("动能", candidate.s_momentum),
+                                 ("期权", candidate.s_options)):
+                selection.append(f"{label} {value:g}/10。" if value is not None and math.isfinite(value)
+                                 else f"{label}维度数据缺失。")
+            if not template:
+                selection.append("当前尚无确认的入场形态。")
         if decision.get("why_this"):
             selection.append(decision["why_this"])
         if not selection:

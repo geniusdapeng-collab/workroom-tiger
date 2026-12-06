@@ -28,6 +28,8 @@ from .report import (
     report_research_status, research_security_fields, research_source_anchor,
     research_source_html, research_status_notes,
 )
+from .recommendation_views import price_chart, history_section
+from .stock_labels import stock_label, directory
 from .selection_opinions import METHOD, selection_opinions
 from .research_status import AXIS_LABELS, GATE_LABELS, GATE_STATES, state_label
 
@@ -72,7 +74,7 @@ def _model_instruction_cards(instructions: list[dict]) -> str:
     for item in instructions:
         action = "纸面买入计划" if item["action"] == "buy" else "观察"
         cards.append("<article class='card' style='margin-bottom:10px;overflow-wrap:anywhere'>"
-                     f"<h3>{_esc(item['symbol'])} · {action}</h3>"
+                     f"<h3>{_esc(stock_label(item['symbol']))} · {action}</h3>"
                      f"<p>{_esc(item['action_summary'])}</p><dl>")
         for label, value in model_instruction_fields(item):
             cards.append(f"<dt><b>{label}</b></dt><dd>{_esc(value)}</dd>")
@@ -128,8 +130,8 @@ def _research_security_cards(status: dict) -> str:
     for row in rows:
         state = row["state"]
         parts.append(f"<article class='research-security-card' data-research-security data-state='{_esc(state)}' "
-                     f"data-search='{_esc(row['symbol'] + ' ' + (row['security_id'] or ''))}'>"
-                     f"<div class='research-card-heading'><h3>{_esc(row['symbol'])}</h3>"
+                     f"data-search='{_esc(stock_label(row['symbol']) + ' ' + (row['security_id'] or ''))}'>"
+                     f"<div class='research-card-heading'><h3>{_esc(stock_label(row['symbol']))}</h3>"
                      f"<span class='research-state state-{_esc(state.lower())}'>{_esc(state_label(state))}</span></div>"
                      "<dl class='research-fields'>")
         for label, value in research_security_fields(row):
@@ -448,7 +450,8 @@ def _etf_zh(etf: str) -> str:
 
 def _name_zh(ticker: str) -> str:
     """标的代码 → 中文公司名（未收录返回空串，展示层自行回退）。"""
-    return _TICKER_ZH.get((ticker or "").upper(), "")
+    meta = directory().get((ticker or "").upper())
+    return " · ".join(meta) if meta else _TICKER_ZH.get((ticker or "").upper(), "中文名待核实 · 行业待核实")
 
 
 def _prosperity_label(score) -> str:
@@ -1485,7 +1488,7 @@ def _sim_tab(sim: dict) -> str:
         P.append("<table style='margin-top:6px'><tr><th>标的</th><th>股数</th><th>成本</th>"
                  "<th>止损</th><th>初始计划风险</th><th>入场日</th><th>产业链</th></tr>")
         for p in st["positions"]:
-            P.append(f"<tr><td><b>{p['ticker']}</b></td><td>{p['shares']}</td>"
+            P.append(f"<tr><td><b>{_esc(stock_label(p['ticker']))}</b></td><td>{p['shares']}</td>"
                      f"<td>{p['entry_price']:.2f}</td><td style='color:{RED}'>{p['stop']:.2f}</td>"
                      f"<td>${p['risk_usd']:,.0f}</td><td>{p['entry_date']}</td>"
                      f"<td>{p.get('chain') or '-'}</td></tr>")
@@ -1509,7 +1512,7 @@ def _sim_tab(sim: dict) -> str:
             col = GREEN if c["pnl_usd"] > 0 else RED
             gross_r = c.get("gross_r")
             friction = c.get("friction_cost")
-            P.append(f"<tr><td><b>{c['ticker']}</b></td>"
+            P.append(f"<tr><td><b>{_esc(stock_label(c['ticker']))}</b></td>"
                      f"<td>{c['entry_date'][5:]} @{c['entry']:.2f}</td>"
                      f"<td>{c['exit_date'][5:]} @{c['exit']:.2f}</td>"
                      f"<td>{c['shares']}</td>"
@@ -1519,7 +1522,7 @@ def _sim_tab(sim: dict) -> str:
                      f"<td>{c['r_multiple']}R</td><td>{c['days']}</td>"
                      f"<td class='sub'>{_esc(c['reason'])}</td></tr>"
                      if friction is not None else
-                     f"<tr><td><b>{c['ticker']}</b></td>"
+                     f"<tr><td><b>{_esc(stock_label(c['ticker']))}</b></td>"
                      f"<td>{c['entry_date'][5:]} @{c['entry']:.2f}</td>"
                      f"<td>{c['exit_date'][5:]} @{c['exit']:.2f}</td>"
                      f"<td>{c['shares']}</td>"
@@ -1640,7 +1643,7 @@ def _stock_tab(r: "PipelineResult") -> str:
         P.append("<div class='card'><b>今日无放行标的</b><div class='sub' style='margin-top:6px'>"
                  + accounting +
                  "以下为本轮观察名单前列标的的质量档案，后续仍须重新通过各项闸门。</div></div>")
-        for c in r.watchlist[:3]:
+        for c in r.watchlist[:10]:
             nm = _name_zh(c.ticker)
             nm_html = (f"<span style='font-size:14px;color:{GOLD};margin-left:4px'>"
                        f"{_esc(nm)}</span>") if nm else ""
@@ -1668,7 +1671,7 @@ def _stock_tab(r: "PipelineResult") -> str:
         P.append("<div style='display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px'>")
         for i, p in enumerate(r.picks):
             P.append(f"<button class='subbtn{' active' if i == 0 else ''}' id='stock-btn-{i}' "
-                     f"onclick='showStock({i})'>#{i + 1} {p.ticker}</button>")
+                     f"onclick='showStock({i})'>#{i + 1} {_esc(stock_label(p.ticker))}</button>")
         P.append("</div>")
     for i, pick in enumerate(r.picks):
         P.append(f"<div id='stock-pane-{i}' style='display:{'' if i == 0 else 'none'}'>")
@@ -2060,7 +2063,7 @@ def _ledger_table(entries: list[dict]) -> str:
             status = "<span class='sub'>待成交</span>"
         else:
             status = f"<span class='sub'>状态未知（{_esc(e.get('status') or '未提供')}）</span>"
-        rows.append(f"<tr><td>{e.get('date', '')}</td><td><b>{e.get('ticker', '')}</b></td>"
+        rows.append(f"<tr><td>{e.get('date', '')}</td><td><b>{_esc(stock_label(e.get('ticker', '')))}</b></td>"
                     f"<td>{e.get('mode', '')}</td><td>{e.get('entry_ref')}</td>"
                     f"<td style='color:{RED}'>{e.get('stop')}</td>"
                     f"<td>{e.get('tss_final')}/10</td><td>{e.get('mrs_star')}/10</td>"
@@ -2701,11 +2704,11 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         tk = e.get("ticker", "")
         if e.get("status") == "closed" and e.get("r") is not None:
             col = "#16a34a" if e.get("win") else "#f87171"
-            tape_items.append(f"<span>{e.get('exit_date', '')} <b>{tk}</b> "
+            tape_items.append(f"<span>{e.get('exit_date', '')} <b>{_esc(stock_label(tk))}</b> "
                               f"<b style='color:{col}'>{e['r']:+.2f}R</b>"
                               f" · {_esc(e.get('note') or '已结算')}</span>")
         elif e.get("status") == "open":
-            tape_items.append(f"<span>{e.get('date', '')} <b>{tk}</b> 信号放行 · 跟踪中</span>")
+            tape_items.append(f"<span>{e.get('date', '')} <b>{_esc(stock_label(tk))}</b> 信号放行 · 跟踪中</span>")
     if not tape_items:
         tape_items = ["<span>NO PREDICTION. PROCESS. · 信号逐笔留痕，亏赚如实公示</span>"]
     tape_html = "".join(tape_items)
@@ -2720,13 +2723,19 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         P.append("<p>本期记录未列出观察标的或纸面买入计划。</p>")
     for row in opinions:
         opinion = "建议买入（纸面计划）" if row["buy"] else "暂不建议买入"
-        P.append(f"<article class='card'><h3>{_esc(row['symbol'])}</h3>"
+        P.append(f"<article class='card'><h3>{_esc(stock_label(row['symbol']))}</h3>"
                  f"<p><b>为什么入选</b>　{_esc(row['selection'])}</p>"
                  f"<p><b>系统意见 · {opinion}</b>　{_esc(row['reason'])}</p>")
+        tracking = raw.get("recommendations", {})
+        series = tracking.get("current", {}).get(row["symbol"])
+        if series:
+            P.append(price_chart(tracking["sessions"], series["closes"], series["prior"]))
         if row["condition"]:
             P.append(f"<details><summary>复核条件</summary><p>{_esc(row['condition'])}</p></details>")
         P.append("</article>")
     P.append("</section>")
+    if "recommendations" in raw:
+        P.append(history_section(raw["recommendations"]))
     if research_status is not None:
         P.append(_research_overview(research_status))
 
@@ -2842,7 +2851,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         d_line = "；".join(d_parts) + "。" if d_parts else "今天没有明确主线，方向不明就不硬做。"
         if r.picks:
             k_line = ("刀口看清了，放出 "
-                      + "、".join(f"<b>{p.ticker}</b>" for p in r.picks)
+                      + "、".join(f"<b>{_esc(stock_label(p.ticker))}</b>" for p in r.picks)
                       + f" 这 {len(r.picks)} 枪——每笔都写清认错线，跌破就走，不商量。")
         elif accounting_blocked:
             k_line = "本轮仅保留研究；USD 交易记账暂停，原有账本保持原样。"
@@ -2916,7 +2925,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                      f"<div class='sub' style='margin-top:4px'>{watch_note}</div><table style='margin-top:6px'>"
                      "<tr><th>#</th><th>标的</th><th>日K收盘价</th><th>综合质量</th>"
                      "<th>入场形态</th><th>关键位</th><th>产业链</th></tr>")
-            for i, c in enumerate(r.watchlist[:5], 1):
+            for i, c in enumerate(r.watchlist[:10], 1):
                 nm = _name_zh(c.ticker)
                 nm_html = f"<div class='sub'>{_esc(nm)}</div>" if nm else ""
                 P.append(f"<tr><td>{i}</td><td><b>{c.ticker}</b>{nm_html}</td>"

@@ -10,6 +10,7 @@ import re
 
 from . import config
 from .data_models import PipelineResult
+from .stock_labels import stock_label
 from .selection_opinions import METHOD, selection_opinions
 from .research_status import AXIS_LABELS, GATE_LABELS, GATE_STATES, project_research_status, state_label
 
@@ -325,7 +326,7 @@ def research_status_markdown(status: dict) -> list[str]:
     if not status["securities"]:
         lines.extend(["本报告没有逐证券记录；缺少记录不能解释为研究后否决或已经空仓。", ""])
     for row in status["securities"]:
-        lines.extend([f"### {_markdown_text(row['symbol'])} · {state_label(row['state'])}", ""])
+        lines.extend([f"### {_markdown_text(stock_label(row['symbol']))} · {state_label(row['state'])}", ""])
         for label, value in research_security_fields(row):
             lines.append(f"- **{label}**：{_markdown_text(value)}")
         for gate, detail in row["gates"].items():
@@ -383,7 +384,7 @@ def research_audit_tables(raw: dict) -> list[tuple[str, tuple, list]]:
     option_status = {"available": "可用", "missing": "缺失", "not_applicable": "不适用"}
     rows = []
     for item in funnel["rows"]:
-        cells = [item["ticker"], item["security_id"], item["entry_template"] or "—",
+        cells = [stock_label(item["ticker"]), item["security_id"], item["entry_template"] or "—",
                  option_status[item["options_evidence"]]]
         for gate in labels:
             detail = item["gates"][gate]
@@ -461,11 +462,25 @@ def render_markdown(r: PipelineResult) -> str:
         lines.extend(["本期记录未列出观察标的或纸面买入计划。", ""])
     for row in opinions:
         opinion = "建议买入（纸面计划）" if row["buy"] else "暂不建议买入"
-        lines.extend([f"### {_markdown_text(row['symbol'])}", "",
+        lines.extend([f"### {_markdown_text(stock_label(row['symbol']))}", "",
                       f"- 为什么入选：{_markdown_text(row['selection'])}",
                       f"- 系统意见：**{opinion}**。{_markdown_text(row['reason'])}"])
         if row["condition"]:
             lines.append(f"- 复核条件：{_markdown_text(row['condition'])}")
+        lines.append("")
+
+    tracking = r.raw.get("recommendations", {})
+    if tracking:
+        from .recommendation_views import change_summary
+        lines.extend(["## 最近六个交易日收盘走势", ""])
+        for symbol, series in tracking["current"].items():
+            trail = " → ".join(day + " " + str(series["closes"].get(day, "缺行情"))
+                               + ("（曾入选）" if day in series["prior"] else "") for day in tracking["sessions"])
+            lines.append(f"- {stock_label(symbol)}　{trail}")
+        lines.extend(["", "## 历史推荐走势", ""])
+        for day, cohort in tracking["history"].items():
+            for symbol, points in cohort["stocks"].items():
+                lines.append(f"- {day} {stock_label(symbol)}　{change_summary(day, points)}")
         lines.append("")
 
     # ---- 老板版四行看板（白皮书 §2.7）----
@@ -482,7 +497,7 @@ def render_markdown(r: PipelineResult) -> str:
         lines.append(f"3. **主线板块**：{main_txt}" +
                      (f" ｜ 次主线: " + "；".join(f"{s.etf}(SHS {s.shs})" for s in sub_sectors) if sub_sectors else ""))
         lines.append(f"4. **允许交易标的**：{len(r.picks)} 只 → " +
-                     ("、".join(p.ticker for p in r.picks) if r.picks else
+                     ("、".join(stock_label(p.ticker) for p in r.picks) if r.picks else
                       "币种执行边界受阻，仅供研究" if _execution_blocked(r.raw) else
                       "本轮无新增纸面买入计划" if company_note else
                       "无达标标的，等待"))
@@ -587,7 +602,7 @@ def render_markdown(r: PipelineResult) -> str:
     lines.append("|---|---|---|---|---|---|---|---|")
     for c in r.watchlist[:15]:
         s_opt = c.s_options if c.s_options is not None else "—"
-        lines.append(f"| {c.ticker} | {c.tss_final} | {c.s_structure} | {c.s_momentum} "
+        lines.append(f"| {stock_label(c.ticker)} | {c.tss_final} | {c.s_structure} | {c.s_momentum} "
                      f"| {s_opt} | {c.entry_template or '-'} | {c.key_level:.2f} | {c.chain_id or '-'} |")
     lines.append("")
 

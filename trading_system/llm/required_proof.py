@@ -1,6 +1,8 @@
 """Read-only reconstruction of required-model evidence before publication."""
 from __future__ import annotations
 
+from ..recommendation_scope import frozen_watch_slots
+
 from datetime import date, datetime, time
 import hashlib
 import json
@@ -382,7 +384,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
                         or any(_hash(actual) != _hash(observed) for actual, observed in frozen_facts)):
                     _fail()
                 approved = [pick["ticker"] for pick in inputs["picks"]]
-                watch = [row["ticker"] for row in inputs["watchlist"] if row["ticker"] not in approved][:5]
+                watch = [row["ticker"] for row in inputs["watchlist"] if row["ticker"] not in approved][:frozen_watch_slots(run, approved)]
                 decision_inputs, decision_value = inputs, output["value"]
                 prepared_market_data = snapshot(by_stage["data.prepare"], "output")["value"]["market_data"]
                 expected_market_asof = market_asof(prepared_market_data, approved + watch, assessment)
@@ -403,7 +405,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
                     _fail()
                 expected_payload = {
                     "approved_picks": inputs["picks"],
-                    "watch_candidates": [row for row in inputs["watchlist"] if row["ticker"] not in approved][:5],
+                    "watch_candidates": [row for row in inputs["watchlist"] if row["ticker"] not in approved][:frozen_watch_slots(run, approved)],
                     "numeric_action": inputs["action"], "mrs": bound_inputs["mrs"],
                     "sectors": bound_inputs["sectors"], "rejections": inputs["rejections"],
                     "risk_rationale": inputs["rationale"],
@@ -652,7 +654,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
     if raw["execution_decisions"] != expected:
         _fail()
     expected_value = {"status": "model_required",
-            "triggered": list(picks) + [row["ticker"] for row in decision_inputs["watchlist"] if row["ticker"] not in picks][:5],
+            "triggered": list(picks) + [row["ticker"] for row in decision_inputs["watchlist"] if row["ticker"] not in picks][:frozen_watch_slots(run, picks)],
             "evidence": {}, "model_output": decision_output,
             "execution_decisions": expected, "action_summary": decision_output["action_summary"]}
     if company_enabled:

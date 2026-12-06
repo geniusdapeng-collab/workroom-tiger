@@ -18,9 +18,10 @@ def test_high_scores_need_a_selection_reason_and_cannot_authorize_buy():
     decisions = [{"symbol":"MODEL","action":"watch","why_this":"相对强度改善","entry_condition":"等待公告"}]
     original = deepcopy(result)
     rows = selection_opinions(result, None, decisions)
-    assert [r["symbol"] for r in rows] == ["MODEL", "SHAPE"]
+    assert [r["symbol"] for r in rows] == ["MODEL", "SHAPE", "RANK"]
     assert all(not r["buy"] and "暂停新开仓" in r["reason"] for r in rows)
     assert "趋势回撤企稳" in rows[1]["selection"]
+    assert "尚无确认的入场形态" in rows[2]["selection"]
     assert rows[0]["condition"] == "等待公告" and result == original
 
 
@@ -47,7 +48,7 @@ def test_limits_supplement_only_and_handles_no_results_and_blocked_accounts():
     result.picks = [signal("Z")]
     result.raw = {"currency_policy":{"execution_blocked":True}}
     rows = selection_opinions(result,None,None)
-    assert [r["symbol"] for r in rows] == ["Z","6","5","4","3","2"]
+    assert [r["symbol"] for r in rows] == ["Z","6","5","4","3","2","1","0"]
     assert all(not r["buy"] for r in rows)
 
 

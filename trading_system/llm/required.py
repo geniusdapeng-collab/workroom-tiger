@@ -5,6 +5,8 @@ model WAIT is a completed decision; an absent model answer is a failed run.
 """
 from __future__ import annotations
 
+from ..recommendation_scope import watch_slots
+
 from dataclasses import asdict
 from datetime import date, datetime, time
 import hashlib
@@ -387,7 +389,7 @@ def _direct_company_evidence(llm, approved):
 def decision(llm, context: dict, docs: list[CleanDocument], account_usd: float) -> dict:
     approved = {pick.ticker: pick for pick in context.get("picks", [])}
     watch = [candidate for candidate in context.get("watchlist", [])
-             if candidate.ticker not in approved][:5]
+             if candidate.ticker not in approved][:watch_slots(approved)]
     symbols = list(approved) + [candidate.ticker for candidate in watch]
     market = market_snapshots(context["market_data"], symbols, assessment_context(llm.execution))
     market_by_symbol = {snapshot["symbol"]: snapshot for snapshot in market}

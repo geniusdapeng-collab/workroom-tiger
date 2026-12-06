@@ -577,7 +577,7 @@ def committed_pointer(state: Path, target: str) -> dict | None:
 
 
 def allowed_account_path(name: str) -> bool:
-    return name in REQUIRED_ACCOUNT_FILES or (
+    return name == "recommendations-v1.json" or name in REQUIRED_ACCOUNT_FILES or (
         isinstance(name, str)
         and name.startswith(("options_hist/", "review_proposals/"))
         and name.endswith(".json"))
@@ -626,6 +626,8 @@ def stage_account(state: Path, run: Path, parent: dict | None) -> dict:
 
 def account_files(reports: Path) -> list[dict]:
     names = set(REQUIRED_ACCOUNT_FILES)
+    if (reports / "recommendations-v1.json").exists():
+        names.add("recommendations-v1.json")
     for folder in ("options_hist", "review_proposals"):
         directory = reports / folder
         if directory.exists():
@@ -966,7 +968,7 @@ def business_summary(run: Path, admission: dict, artifacts: list[dict]) -> dict:
         "cash_usd": sim["cash"], "market_value_usd": round(value, 2),
         "equity_usd": actual_equity, "action": result.get("action"),
         "market_view": result.get("market_view"),
-        "watchlist": result.get("watchlist", [])[:5],
+        "watchlist": result.get("watchlist", [])[:10 if "recommendations" in raw else 5],
         "as_of": {"market_date": date, "market_timezone": "America/New_York",
                   "admitted_at_utc": admission["clock"]["admitted_at_utc"],
                   "benchmark_last_bar": raw.get("freshness", {}).get("benchmark_last_bar"),
