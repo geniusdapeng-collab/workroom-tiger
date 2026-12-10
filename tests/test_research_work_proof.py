@@ -933,9 +933,17 @@ def test_explicit_rejected_native_keeps_known_usage_without_success_or_format_re
         response.url, response.history = url, []
         return response
     monkeypatch.setattr(requests, "post", post)
-    with pytest.raises(WorkUnitError):
-        with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "known rejected envelope"}):
-            clean_round(client, [raw()], acquisition=acquisition)
+    if kind == "length":
+        with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "known rejected envelope"}) as scope:
+            cleaned = clean_round(client, [raw()], acquisition=acquisition)
+            scope.output({"documents": cleaned})
+        # A document whose model answer hit the output ceiling is disclosed
+        # as an unverifiable gap and dropped; it must not abort the report.
+        assert cleaned == []
+    else:
+        with pytest.raises(WorkUnitError):
+            with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "known rejected envelope"}):
+                clean_round(client, [raw()], acquisition=acquisition)
     replay = FixtureReplay(observed, admission, policy)
     result = partial_work_accounting(replay)
     assert len(sent) == 1 and result["known_usage"]["total_tokens"] == 50
