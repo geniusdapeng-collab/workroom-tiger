@@ -101,12 +101,14 @@ def source_research_work_policy(files, profile, source_root: Path | None = None)
         return None
     if not required <= paths:
         raise EvidenceInvalid("RESULT_INVALID", "Frozen research-work implementation is incomplete")
-    from .research_work import research_work_policy
-    legacy = False
+    from .research_work import frozen_research_work_policy
+    reference = next(ref for ref in files if ref["path"] == "trading_system/research_work.py")
     if source_root is not None:
-        marker = read_bytes(source_root, "trading_system/research_work.py")
-        legacy = b"SEGMENT_CONTRACT" not in marker or b"segment_contract" not in marker
-    return research_work_policy(legacy=legacy)
+        verify_ref(source_root, reference, schema="application/source")
+    try:
+        return frozen_research_work_policy(reference["sha256"])
+    except (OSError, ValueError) as exc:
+        raise EvidenceInvalid("RESULT_INVALID", "Frozen research-work policy is unknown") from exc
 
 
 def validate_runtime_input(value: object, profile: str) -> dict:
