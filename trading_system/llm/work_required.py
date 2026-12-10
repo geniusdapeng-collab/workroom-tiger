@@ -47,12 +47,17 @@ DOCUMENT_FORMAT_FAILURES = {
     "INVALID_RESPONSE_JSON": "WORK_OUTPUT_JSON_INVALID",
     "NONFINITE_RESPONSE_JSON": "WORK_OUTPUT_JSON_INVALID",
     "OUTPUT_SCHEMA_MISMATCH": "WORK_OUTPUT_SCHEMA_MISMATCH",
+    # A complete provider envelope that hit its output ceiling is not a
+    # semantic answer. Keep it as a truthfully disclosed per-document gap so
+    # one oversized filing cannot abort the whole morning report.
+    "MODEL_OUTPUT_TRUNCATED": "WORK_OUTPUT_TRUNCATED",
 }
 DOCUMENT_FORMAT_RESULT_CODES = frozenset(DOCUMENT_FORMAT_FAILURES.values())
 SEMANTIC_FAILURE_CODES = frozenset({
     "WORK_ANNOTATION_INVALID",
     "WORK_OUTPUT_JSON_INVALID",
     "WORK_OUTPUT_SCHEMA_MISMATCH",
+    "WORK_OUTPUT_TRUNCATED",
     "WORK_SEGMENT_ANNOTATION_INVALID",
     "WORK_SEGMENT_OFFSET_INVALID",
     "WORK_SPAN_BINDING_INVALID",
