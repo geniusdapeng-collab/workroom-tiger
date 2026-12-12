@@ -312,7 +312,8 @@ def _fallback_spans(content, boundaries, maximum, fits_segment):
                                 "The original cannot fit the admitted segment count")
         first_content = _NONSPACE.search(content, cursor)
         if first_content is None:
-            raise WorkUnitError("SEGMENTS_INVALID", "No original text remains in this segment")
+            raise WorkUnitError("SEGMENT_WINDOW_EXCEEDED",
+                                "Trailing whitespace cannot fit a segment with original text")
         next_index = bisect_right(boundaries, first_content.start())
 
         def fits(end):
@@ -324,7 +325,7 @@ def _fallback_spans(content, boundaries, maximum, fits_segment):
             # no sentence or newline boundary. Keep every original character,
             # preferring a word boundary close to the fitting Unicode offset.
             upper = min(boundaries[next_index], final_content_end)
-            best = _last_fitting_boundary(range(first_content.end(), upper), fits)
+            best = _last_fitting_boundary(range(first_content.end(), upper + 1), fits)
             if best is None:
                 raise WorkUnitError("SEGMENT_WINDOW_EXCEEDED",
                                     "Original text cannot fit the admitted model window")
@@ -333,12 +334,21 @@ def _fallback_spans(content, boundaries, maximum, fits_segment):
             word_end = max((match.end() for match in nearby), default=best)
             if word_end != best and fits(word_end):
                 best = word_end
-        next_content = _NONSPACE.search(content, best)
-        if (next_content is not None and next_content.start() > best
-                and not fits_segment(best, next_content.end(), number + 1)):
-            # Keep trailing whitespace with this segment when leaving it all
-            # to the next would prevent even its first text from fitting.
-            best = _last_fitting_boundary(range(best + 1, next_content.start() + 1), fits) or best
+        if best < len(content):
+            next_content = _NONSPACE.search(content, best)
+            if next_content is not None and next_content.start() > best:
+                if not fits_segment(best, next_content.end(), number + 1):
+                    best = _last_fitting_boundary(range(best + 1, next_content.start() + 1), fits) or best
+                    if not fits_segment(best, next_content.end(), number + 1):
+                        # Leave one original character with the next span,
+                        # so it can carry blank text without being empty.
+                        anchor = len(content[cursor:best].rstrip()) + cursor - 1
+                        if anchor > first_content.start() and fits(anchor):
+                            best = anchor
+            elif next_content is None:
+                anchor = final_content_end - 1
+                if anchor > first_content.start() and fits(anchor) and fits_segment(anchor, len(content), number + 1):
+                    best = anchor
         spans.append([cursor, best])
         cursor, number = best, number + 1
     return spans

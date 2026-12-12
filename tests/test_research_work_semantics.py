@@ -190,6 +190,8 @@ def test_structural_segment_plan_covers_every_original_character_without_truncat
     ("名称" * 32) + "\n" + ("数据" * 32) + "\n结尾",
     "Revenue 1\n" + ("\t" * 80) + "Revenue 2",
     "Revenue 1\n\n" + ("\t" * 42) + "\nRevenue 2",
+    "A" * 51 + " " * 71 + "B",
+    ("Title " * 20) + "\t" * 43,
 ])
 def test_oversized_structure_is_split_without_losing_any_source_bytes(text):
     from hashlib import sha256
@@ -212,6 +214,7 @@ def test_oversized_structure_is_split_without_losing_any_source_bytes(text):
     assert len(segments) > 1
     for row, segment in zip(manifest["segments"], segments, strict=True):
         assert row["sha256"] == sha256(segment.content.encode()).hexdigest()
+        assert segment.content.strip()
         assert segment.content == text[row["start"]:row["end"]]
         assert planner.plan_chat(**document_arguments("extract", segment, ["XLK"], {}))[1] <= 60
     assert plan_document_segments(planner, original, ["XLK"], {}, policy) == (manifest, segments)
