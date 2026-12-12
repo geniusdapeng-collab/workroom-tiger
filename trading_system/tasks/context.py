@@ -25,6 +25,24 @@ _DOCUMENT_FORMAT_FAILURES = {
 }
 
 
+def complete_http_rejection_usage(observation, request):
+    """Reconstruct the ledger's zero-token outcome from a validated rejection."""
+    from ..llm.json_observation import TOOL_CONTRACT
+
+    diagnostic = observation.get("transport_diagnostic") or {}
+    transport = observation["transport"]
+    http_error = transport.get("http_error") or {}
+    if (observation["response"] is None and "rejected_native" not in observation
+            and diagnostic.get("code") == "HTTP_ERROR"
+            and diagnostic.get("http_status") == http_error.get("http_status")
+            and http_error.get("body_complete") is True
+            and (request.get("response_observation_contract") != TOOL_CONTRACT
+                 or transport["final_response_url"] == request["endpoint"]
+                 and transport["redirected"] is False)):
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    return None
+
+
 class UnitContext:
     def __init__(self, store, lease, *, client_factory=None, register_client=None):
         self.store, self.lease = store, lease
@@ -299,15 +317,8 @@ class UnitExecutionContext(ExecutionContext):
             return super().model_attempt_snapshot(value)
         amount = None if native is None else {key: native["usage"][key]
             for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
-        diagnostic = value.get("transport_diagnostic")
-        http_error = (value.get("transport") or {}).get("http_error")
-        if (native is None and type(diagnostic) is dict
-                and diagnostic.get("code") == "HTTP_ERROR"
-                and type(http_error) is dict and http_error.get("body_complete") is True):
-            # A complete non-2xx envelope proves that no model completion was
-            # produced. Account it as a zero-token rejection so one rate limit
-            # cannot poison the global unresolved-attempt gate for every worker.
-            amount = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        if amount is None:
+            amount = complete_http_rejection_usage(value, self._task_request)
         self.work_store.record_response(self.lease, self._task_attempt.attempt_id, value, usage=amount)
         if amount is not None:
             if not self.work_store.attempt(self._task_attempt.attempt_id)["state"] == "dispatched":
@@ -413,8 +424,7 @@ def verify_child_seal(work_store, ref):
                 "Failed child model call requires a bound schema failure")
         observations = failure["response_observation"]["attempts"]
     with work_store._tx() as connection:
-        attempts = sorted((row for row in work_store._rows(connection, "attempts")
-                           if row["unit_id"] == value["unit_id"]), key=lambda row: row["ordinal"])
+        attempts = work_store._attempts_for_unit_rows(connection, value["unit_id"])
     if len(attempts) != len(observations) or not attempts:
         raise WorkUnitError("CHILD_SEAL_INVALID", "Child model attempt count differs")
     for attempt, observation in zip(attempts, observations):

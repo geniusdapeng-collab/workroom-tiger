@@ -58,6 +58,26 @@ def verify_and_accept(store, value):
     verify_child_seal(store, value["child_seal_ref"])
 
 
+def test_child_seal_reads_only_attempts_for_that_unit(observed, tmp_path, monkeypatch):
+    store, _lease, child = child_fixture(tmp_path, observed, [unit("extract"), unit("other")])
+    monkeypatch.setattr(requests, "post",
+                        lambda *args, **kwargs: Response(native('{"score":7,"reason":"ok"}', "child-native")))
+    with child.step("clean.llm_semantic", {"TEST_FIXTURE": "whole original"}) as scope:
+        scope.output(invoke(child))
+    unrelated = store.claim_ready("other-worker")
+    assert unrelated.unit_id == "other"
+    work_observed(store, unrelated)
+    ref = child.seal()
+    original_rows = store._rows
+
+    def rows(connection, table):
+        assert table != "attempts", "Child proof must not scan unrelated attempts"
+        return original_rows(connection, table)
+
+    monkeypatch.setattr(store, "_rows", rows)
+    assert verify_child_seal(store, ref)["unit_id"] == "extract"
+
+
 def test_child_same_wire_reanswer_is_globally_durable_before_second_send(observed, tmp_path, monkeypatch):
     store, lease, child = child_fixture(tmp_path, observed)
     replies = iter([native('{"score":', "bad-child"), native('{"score":7,"reason":"ok"}', "good-child")])

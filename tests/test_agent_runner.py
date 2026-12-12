@@ -213,6 +213,42 @@ def test_task_deadline_terminal_failure_is_queryable(tmp_path):
     assert observed["data"]["error"] == error
 
 
+@pytest.mark.parametrize("code", [
+    "SEGMENT_WINDOW_EXCEEDED", "SEGMENT_LIMIT_EXCEEDED",
+    "MODEL_BALANCE_INSUFFICIENT", "MODEL_OUTPUT_TRUNCATED",
+])
+def test_research_terminal_failure_is_queryable_and_replays_same_key(tmp_path, code):
+    from trading_system.agent_supervisor import error_record
+    from trading_system.tasks.contracts import WorkUnitError
+
+    state = tmp_path / "state"
+    run_id = "run-" + "c" * 32
+    run = state / "runs" / run_id
+    request = REQUEST | {"profile": "us-public-intelligence-paper-v2"}
+    key_digest = runner.digest(request["idempotency_key"].encode("ascii"))
+    error = error_record(WorkUnitError(code, "Research stopped at a documented limit"),
+                         run_id=run_id, stage="clean.llm_semantic")
+    atomic_json(run, "request.json", request)
+    atomic_json(run, "status.json", {"schema": "tiger.status.v1", "run_id": run_id,
+                                    "status": "failed", "error": error})
+    atomic_json(state, f"keys/{key_digest}.json", {
+        "schema": "tiger.idempotency.v1", "run_id": run_id,
+        "request_sha256": runner.digest(runner.json_bytes(request)),
+    })
+
+    process, observed = invoke(state, "status", {"run_id": run_id, "detail": "cards", "limit": 1})
+    assert process.returncode == 0 and observed["operation_ok"] is True, observed
+    assert observed["status"] == "failed" and observed["data"]["error"] == error
+    assert not observed["data"]["active"] and observed["verification"] is None
+
+    process, replay = invoke(state, "run", request, mode="paper")
+    assert process.returncode == 8 and replay["operation_ok"] is False, replay
+    assert replay["run_id"] == run_id and replay["error"] == error
+    assert replay["data"]["idempotent_replay"] is True
+    assert [path.name for path in (state / "runs").iterdir()] == [run_id]
+    assert pointer_read(state) is None
+
+
 def test_scheduler_cancellation_is_queryable_as_a_terminal_state(tmp_path):
     state = tmp_path / "state"
     run_id = "run-" + "b" * 32

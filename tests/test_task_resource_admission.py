@@ -77,6 +77,100 @@ def test_handler_exception_releases_full_weight_for_next_unit(tmp_path):
         coordinator.close()
 
 
+@pytest.mark.parametrize("weighted", [False, True])
+def test_provider_balance_stops_new_leases_and_drains_existing_handlers(tmp_path, monkeypatch, weighted):
+    from trading_system.redline.model_diagnostics import RequiredModelUnavailable
+
+    store = create(tmp_path, [unit("a-balance"), unit("b-running"), unit("c-ready")])
+    running, recorded = Event(), Event()
+    original_fail = store.fail
+
+    def fail(lease, code, *, retryable=False):
+        original_fail(lease, code, retryable=retryable)
+        if code == "MODEL_BALANCE_INSUFFICIENT":
+            recorded.set()
+
+    monkeypatch.setattr(store, "fail", fail)
+    settings = {"resource_capacity": {"tokens": 2},
+                "resource_cost": lambda spec: {"tokens": 1}} if weighted else {}
+    coordinator = Coordinator(store, max_workers=2, **settings)
+
+    def handler(context):
+        if context.lease.unit_id == "a-balance":
+            assert running.wait(3)
+            raise RequiredModelUnavailable("HTTP_ERROR", http_status=402)
+        if context.lease.unit_id == "b-running":
+            running.set()
+            assert recorded.wait(3)
+            return {"ok": True}
+        pytest.fail("balance exhaustion must leave the unclaimed unit ready")
+
+    try:
+        result = coordinator.run({"extract": handler}, validators={"extract": valid}, timeout=5)
+        assert result["scope_state"] == "failed"
+        assert store.unit("a-balance")["error_code"] == "MODEL_BALANCE_INSUFFICIENT"
+        assert store.unit("a-balance")["retryable"] == 0
+        assert store.read_result("b-running")["value"] == {"ok": True}
+        assert store.unit("c-ready")["state"] == "ready"
+        assert result["resources"]["used"] == ({"tokens": 0} if weighted else {})
+    finally:
+        coordinator.close()
+
+
+def test_provider_balance_latch_is_checked_after_calculating_lease_cost(tmp_path, monkeypatch):
+    from trading_system.redline.model_diagnostics import RequiredModelUnavailable
+
+    store = create(tmp_path, [unit("a-balance"), unit("b-planning")])
+    planning, recorded = Event(), Event()
+    original_fail = store.fail
+
+    def fail(lease, code, *, retryable=False):
+        original_fail(lease, code, retryable=retryable)
+        if code == "MODEL_BALANCE_INSUFFICIENT":
+            recorded.set()
+
+    def cost(spec):
+        if spec.unit_id == "b-planning":
+            planning.set()
+            assert recorded.wait(3)
+        return {"tokens": 1}
+
+    def handler(context):
+        assert context.lease.unit_id == "a-balance"
+        assert planning.wait(3)
+        raise RequiredModelUnavailable("HTTP_ERROR", http_status=402)
+
+    monkeypatch.setattr(store, "fail", fail)
+    coordinator = Coordinator(store, max_workers=2, resource_capacity={"tokens": 2}, resource_cost=cost)
+    try:
+        result = coordinator.run({"extract": handler}, validators={"extract": valid}, timeout=5)
+        assert recorded.is_set()
+        assert store.unit("b-planning")["state"] == "ready"
+        assert result["resources"]["used"] == {"tokens": 0}
+    finally:
+        coordinator.close()
+
+
+def test_other_provider_http_status_keeps_ready_work_dispatchable(tmp_path):
+    from trading_system.redline.model_diagnostics import RequiredModelUnavailable
+
+    store = create(tmp_path, [unit("a-forbidden"), unit("b-ready")])
+    coordinator = Coordinator(store, max_workers=1)
+
+    def handler(context):
+        if context.lease.unit_id == "a-forbidden":
+            raise RequiredModelUnavailable("HTTP_ERROR", http_status=403)
+        return {"ok": True}
+
+    try:
+        result = coordinator.run({"extract": handler}, validators={"extract": valid}, timeout=5)
+        assert result["scope_state"] == "failed"
+        assert store.unit("a-forbidden")["error_code"] == "UNIT_HANDLER_FAILED"
+        assert store.read_result("b-ready")["value"] == {"ok": True}
+    finally:
+        coordinator.close()
+
+
 def test_handler_validation_keeps_only_whitelisted_error_code(tmp_path):
     store = create(tmp_path, [unit("invalid"), unit("opaque")])
     coordinator = Coordinator(store, max_workers=1)

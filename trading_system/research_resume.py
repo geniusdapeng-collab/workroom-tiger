@@ -441,7 +441,8 @@ def _history_value(run, admission, policy, *, proof=None):
             raise EvidenceInvalid("EVIDENCE_HASH_MISMATCH", "Parent I/O checkpoint differs from the completed stage")
     from .research_work import work_manifest
     from .tasks.store import WorkStore
-    work = WorkStore.open(run / "tasks", work_manifest(admission)).verify()
+    store = WorkStore.open(run / "tasks", work_manifest(admission), verify_checks=False)
+    work = store.verify()
     return {"schema": HISTORY, **_binding(run, admission), "completed_attempt": current["number"],
         "attempts": starts, "archives": archives,
         "events_ref": file_ref(run, current["events_path"], "application/x-ndjson"),

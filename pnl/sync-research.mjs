@@ -130,7 +130,12 @@ export async function syncResearch({ env = process.env, date = marketDate(), pro
     if (state) {
       if (state.schemaVersion !== 1 || state.profile !== profile || state.date !== date || state.runnerStateRoot !== config.stateRoot || state.python !== config.python || (runId && state.runId !== runId) || (state.runId !== null && !RUN_ID.test(state.runId)) || !['prepared', 'accepted', 'verified', 'published', 'failed'].includes(state.phase)) error('SYNC_STATE_CONFLICT', 'Persistent date/profile identity or trusted configuration differs');
       if (!state.imported && canonical(state.request) !== canonical(request)) error('SYNC_STATE_CONFLICT', 'Persistent original request differs');
-      if (state.payload) { validateResearch(state.payload); if (state.payload.runId !== state.runId || state.payload.idempotencyKey !== `pnl-${identity}`) error('SYNC_STATE_CONFLICT', 'Persistent publication identity differs'); }
+      if (state.payload) {
+        if (!['verified', 'published'].includes(state.phase)) error('SYNC_STATE_CONFLICT', 'Persistent payload has no verified publication phase');
+        if (state.payload.schemaVersion !== 2) error('SYNC_STATE_CONFLICT', 'Persistent payload must match the required model research contract');
+        validateResearch(state.payload);
+        if (state.payload.runId !== state.runId || state.payload.idempotencyKey !== `pnl-${identity}`) error('SYNC_STATE_CONFLICT', 'Persistent publication identity differs');
+      }
       if (['verified', 'published'].includes(state.phase) && (!state.payload || state.evidence?.receiptHash !== state.payload.receiptHash || state.evidence?.runId !== state.runId)) error('SYNC_STATE_CONFLICT', 'Persistent verified evidence is missing or differs');
       if (state.phase === 'published' && !publicationReceiptMatches(state.websiteReceipt, state.payload)) error('SYNC_STATE_CONFLICT', 'Persistent published receipt is missing or differs');
     } else {
@@ -142,12 +147,15 @@ export async function syncResearch({ env = process.env, date = marketDate(), pro
     const pending = async reason => { await saveState(file, state, env); return { status: 'pending', reason, phase: state.phase, runId: state.runId, idempotencyKey: state.request?.idempotency_key ?? null, observationStopped: true, workerCancellationRequested: false }; };
     const call = async (operation, input) => { const remaining = deadline - Date.now(); if (remaining < 1000) error('OBSERVATION_TIMEOUT', 'Observation stopped; accepted workers continue independently'); return invoke(operation, input, config, Math.max(1, remaining - 500)); };
     try {
-      const doctor = await call('doctor', {});
-      if (!doctor.operation_ok || doctor.status !== 'ready' || doctor.data?.access_mode !== 'paper') error('RUNNER_NOT_READY', 'Controlled Tiger doctor did not report a ready paper deployment');
-      const description = await call('describe', { profile });
-      if (!description.operation_ok || description.data?.profile?.profile !== profile || description.data?.access_mode !== 'paper') error('PROFILE_NOT_AVAILABLE', 'Controlled Tiger describe did not match the reviewed profile');
-      const modelContract = description.data.profile.model_contract;
-      if (description.data.profile.execution?.model_mode !== 'enabled' || modelContract?.required !== true || modelContract.provider !== 'deepseek' || modelContract.model !== 'deepseek-flash' || modelContract.release !== 'DeepSeek-V4.1-Flash-1017' || modelContract.search_mode !== 'provider_native_search') error('MODEL_REQUIRED', 'Controlled Tiger describe did not advertise the exact required DeepSeek policy');
+      // The verified payload can be delivered even when the research worker is offline.
+      if (state.phase !== 'verified') {
+        const doctor = await call('doctor', {});
+        if (!doctor.operation_ok || doctor.status !== 'ready' || doctor.data?.access_mode !== 'paper') error('RUNNER_NOT_READY', 'Controlled Tiger doctor did not report a ready paper deployment');
+        const description = await call('describe', { profile });
+        if (!description.operation_ok || description.data?.profile?.profile !== profile || description.data?.access_mode !== 'paper') error('PROFILE_NOT_AVAILABLE', 'Controlled Tiger describe did not match the reviewed profile');
+        const modelContract = description.data.profile.model_contract;
+        if (description.data.profile.execution?.model_mode !== 'enabled' || modelContract?.required !== true || modelContract.provider !== 'deepseek' || modelContract.model !== 'deepseek-flash' || modelContract.release !== 'DeepSeek-V4.1-Flash-1017' || modelContract.search_mode !== 'provider_native_search') error('MODEL_REQUIRED', 'Controlled Tiger describe did not advertise the exact required DeepSeek policy');
+      }
       if (!state.runId) {
         if (env.LLM_BACKEND !== 'api' || env.LLM_BASE_URL !== 'https://api.deepseek.com' || env.LLM_MODEL !== 'deepseek-flash' || typeof env.LLM_API_KEY !== 'string' || !env.LLM_API_KEY.length || env.LLM_API_KEY.length > 4096 || /[^\x21-\x7e]/.test(env.LLM_API_KEY)) error('MODEL_CONFIGURATION_REQUIRED', 'Load the protected fixed DeepSeek configuration before starting a new run');
         const accepted = await call('run', state.request);

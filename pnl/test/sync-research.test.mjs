@@ -71,12 +71,54 @@ test('accepted running research returns pending, resumes the existing ID, and ne
   running = false; const second = await syncResearch({ env: f.env, date: DATE, profile: PROFILE }, { invoke, publish: f.publish }); assert.equal(second.status, 'published_and_verified'); assert.equal(f.calls.filter(c => c.operation === 'run').length, 1);
 });
 
-test('lost website response retries the persisted identical payload without rerunning research', async t => {
-  const f = await setup(t); let dropped = false;
-  const publish = async options => { if (!dropped) { dropped = true; f.published.push(options); throw new TypeError('network response lost'); } return f.publish(options); };
-  assert.equal((await syncResearch({ env: f.env, date: DATE, profile: PROFILE }, { invoke: f.invoke, publish })).status, 'pending');
-  assert.equal((await syncResearch({ env: f.env, date: DATE, profile: PROFILE }, { invoke: f.invoke, publish })).status, 'published_and_verified');
-  assert.deepEqual(f.published[0].record, f.published[1].record); assert.equal(f.calls.filter(c => c.operation === 'run').length, 1); assert.equal(f.calls.filter(c => c.operation === 'verify').length, 1);
+test('lost website response retries the identical verified payload while the research worker is unavailable', async t => {
+  const f = await setup(t);
+  const options = { env: f.env, date: DATE, profile: PROFILE };
+  const publish = async options => {
+    if (f.published.length) return f.publish(options);
+    f.published.push(options);
+    throw new TypeError('network response lost');
+  };
+  const pending = await syncResearch(options, { invoke: f.invoke, publish });
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.phase, 'verified');
+  const offline = async operation => assert.fail(`Publication retry unexpectedly called the offline worker for ${operation}`);
+  const retried = await syncResearch(options, { invoke: offline, publish });
+  assert.equal(retried.status, 'published_and_verified');
+  assert.equal(retried.runId, pending.runId);
+  assert.deepEqual(f.published[0].record, f.published[1].record);
+  assert.equal(f.calls.filter(c => c.operation === 'run').length, 1);
+  assert.equal(f.calls.filter(c => c.operation === 'verify').length, 1);
+});
+
+test('publication retry rejects payloads outside the verified and published phases', async t => {
+  const f = await setup(t);
+  await syncResearch({ env: f.env, date: DATE }, { invoke: f.invoke, publish: f.publish });
+  const state = JSON.parse(await readFile(f.stateFile, 'utf8'));
+  state.phase = 'accepted';
+  state.evidence = null;
+  state.websiteReceipt = null;
+  await writeFile(f.stateFile, JSON.stringify(state));
+  const unexpected = async () => assert.fail('An inconsistent checkpoint reached the worker or website');
+  await assert.rejects(syncResearch({ env: f.env, date: DATE }, { invoke: unexpected, publish: unexpected }), {
+    code: 'SYNC_STATE_CONFLICT',
+  });
+});
+
+test('verified checkpoint refuses a legacy model-disabled payload', async t => {
+  const f = await setup(t);
+  const options = { env: f.env, date: DATE };
+  const loseResponse = async () => { throw new TypeError('network response lost'); };
+  const pending = await syncResearch(options, { invoke: f.invoke, publish: loseResponse });
+  assert.equal(pending.phase, 'verified');
+  const state = JSON.parse(await readFile(f.stateFile, 'utf8'));
+  const { model, executionDecisions, ...record } = state.payload;
+  state.payload = { ...record, schemaVersion: 1, modelMode: 'disabled' };
+  await writeFile(f.stateFile, JSON.stringify(state));
+  const unexpected = async () => assert.fail('Legacy checkpoint reached the worker or website');
+  await assert.rejects(syncResearch(options, { invoke: unexpected, publish: unexpected }), {
+    code: 'SYNC_STATE_CONFLICT',
+  });
 });
 
 test('an HTML proxy rejection is reported instead of indefinitely retrying the unchanged payload', async t => {

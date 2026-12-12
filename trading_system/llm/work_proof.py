@@ -20,7 +20,7 @@ from ..research_work import (RESEARCH_WORK_CONTRACT, SNAPSHOT_CONTRACT,
     WORK_CLEAN_CONTRACT, validate_research_work_policy, work_manifest)
 from ..search.models import RawDocument
 from ..tasks.contracts import UnitSpec, value_hash
-from ..tasks.context import verify_child_seal
+from ..tasks.context import complete_http_rejection_usage, verify_child_seal
 from ..tasks.store import WorkStore
 from . import intelligence_required as legacy
 from .deepseek_required import (MODEL, RELEASE, SEARCH_MODE, sanitize_model_text,
@@ -164,9 +164,15 @@ class ResearchWorkProof:
             diagnostic = validate_model_diagnostic(failure["diagnostic"])
             observation = validate_reference_observation(failure["response_observation"])
             attempts = replay._observed_attempts(stage, request, observation)
-            failure_code = DOCUMENT_FORMAT_FAILURES.get(diagnostic.get("code"))
+            diagnostic_code = diagnostic["code"]
+            failure_code = DOCUMENT_FORMAT_FAILURES.get(diagnostic_code)
+            # Truncation is proven by the complete native response envelope
+            # before parsing assistant content. The replay above authenticates
+            # the original finish reason and the recorded usage.
+            expected_stage = ("http_envelope" if diagnostic_code == "MODEL_OUTPUT_TRUNCATED"
+                              else "assistant_content")
             if (failure_code is None
-                    or diagnostic.get("json_stage") != "assistant_content"
+                    or diagnostic.get("json_stage") != expected_stage
                     or attempts[-1][2]["diagnostic"] != diagnostic):
                 _fail(stage)
             # _observed_attempts retains these replies in native accounting.
@@ -201,7 +207,7 @@ class ResearchWorkProof:
         return deepcopy(proof["parsed"])
 
     @_boundary
-    def verify_join(self, stage, call, expected_spec, arguments, *, stage_input):
+    def verify_join(self, stage, call, expected_spec, arguments, *, stage_input, bound_result=None):
         replay, store = self.replay, self.store
         spec = expected_spec.to_dict()
         unit_id = spec["unit_id"]
@@ -212,7 +218,12 @@ class ResearchWorkProof:
             _fail(stage)
         unit = store.unit(unit_id)
         _same(unit["spec"], spec, stage)
-        result = store.read_result(unit_id)
+        if bound_result is None:
+            result = store.read_result(unit_id)
+        else:
+            ref, result = bound_result
+            if ref != unit["result_ref"]:
+                _fail(stage)
         saved = result["value"]
         if not isinstance(saved, dict) or set(saved) != {"child_seal_ref", "output"}:
             _fail(stage)
@@ -254,7 +265,7 @@ class ResearchWorkProof:
 
     @_boundary
     def verify_document(self, raw, extract_call_or_calls, review_call=None, *,
-                        validation_context, return_count=False):
+                        validation_context, return_count=False, read_bound_result=None):
         from .work_required import (document_arguments, document_unit_specs,
             merged_annotation_limits, plan_document_segments,
             segment_summary_arguments, summary_schema)
@@ -268,6 +279,7 @@ class ResearchWorkProof:
 
         validate_raw_documents([raw])
         store = self.store
+        read = store.read_bound_result if read_bound_result is None else read_bound_result
         calls = list(extract_call_or_calls if review_call is None
                      else [extract_call_or_calls, review_call])
         stage = "clean.llm_semantic"
@@ -284,7 +296,8 @@ class ResearchWorkProof:
 
         def consume(spec, arguments=None, stage_input=None):
             nonlocal index
-            result = store.read_result(spec.unit_id)
+            bound_result = read(spec.unit_id)
+            _, result = bound_result
             saved = result["value"]
             if type(saved) is dict and saved.get("schema") == TERMINAL_RESULT_SCHEMA:
                 validate_terminal_result(store, saved)
@@ -297,7 +310,7 @@ class ResearchWorkProof:
             call = calls[index]
             index += 1
             return self.verify_join(stage, call, spec, arguments,
-                                    stage_input=stage_input)
+                                    stage_input=stage_input, bound_result=bound_result)
 
         def expect_semantic_failure(saved, native, source, phase, segment_id):
             if type(saved) is not dict or saved.get("schema") != SEMANTIC_FAILURE_SCHEMA:
@@ -454,7 +467,7 @@ class ResearchWorkProof:
                     try:
                         merged = merge_segment_annotations(
                             raw, annotations, summary_zh=native["summary_zh"],
-                            limits=merged_annotation_limits(len(segments)),
+                            limits=merged_annotation_limits(len(segments), self.policy),
                             target_ids=legacy.TARGET_IDS)
                         validate_annotation(merged, self.replay.cutoff, **validation_context)
                     except Exception as error:
@@ -485,7 +498,7 @@ class ResearchWorkProof:
                 "global_review": global_review}, stage)
             document = merge_segment_annotations(
                 raw, annotations, summary_zh=native["summary_zh"],
-                limits=merged_annotation_limits(len(segments)), target_ids=legacy.TARGET_IDS)
+                limits=merged_annotation_limits(len(segments), self.policy), target_ids=legacy.TARGET_IDS)
             validate_annotation(document, self.replay.cutoff, **validation_context)
         source_complete = raw.meta.get("completeness") == "complete"
         disposition = ("eligible" if review_accepted and source_complete else "unverifiable")
@@ -746,20 +759,25 @@ def partial_work_accounting(replay, *, parent_accounting=None):
             usage = verdict["usage"]
             amount = None if usage is None else {key: usage[key] for key in
                 ("prompt_tokens", "completion_tokens", "total_tokens")}
+            if amount is None and envelope["usage"] is not None:
+                # Earlier runners could leave the same outcome unknown. Bind
+                # zero only when the ledger actually recorded that outcome.
+                amount = complete_http_rejection_usage(native, request)
             _same(amount, envelope["usage"], stage)
             response_id, native_hash = response_identity(native)
             row = {"observation_id": observation["observation_id"], "native_ref": observation["ref"],
-                "provider_response_id": response_id, "usage_known": usage is not None,
+                "provider_response_id": response_id, "usage_known": amount is not None,
                 "usage": amount, "diagnostic": verdict["diagnostic"], "late": bool(observation["late"])}
             native_rows.append(row)
             if observation["observation_id"] == attempt["observation_id"]:
                 attached = row
-            if usage is not None:
-                owner = response_owners.get(response_id)
-                binding = (identity, native_hash, amount)
-                if owner is not None and owner != binding:
-                    _fail(stage)
-                response_owners[response_id] = binding
+            if amount is not None:
+                if response_id is not None:
+                    owner = response_owners.get(response_id)
+                    binding = (identity, native_hash, amount)
+                    if owner is not None and owner != binding:
+                        _fail(stage)
+                    response_owners[response_id] = binding
                 known[(identity, response_id)] = amount
                 native_records[(request["call_id"], attempt["ordinal"], response_id)] = {
                     "attempt_id": identity, "usage": amount}
@@ -948,7 +966,7 @@ def verify_clean(replay, registry, archive, bundle, frontier, plan, snapshots, p
     from ..research_relations import validate_research_events
     from ..search.credibility import scoring_docs
     from ..search.event_identity import STRUCTURED_EVENT_CONTRACT
-    from .intelligence_proof import _normalized_assessment, _project_gaps
+    from .intelligence_proof import _verify_frozen_assessment
 
     stage = "clean.llm_semantic"
     verifier = work_proof(replay)
@@ -975,12 +993,14 @@ def verify_clean(replay, registry, archive, bundle, frontier, plan, snapshots, p
             "entity_registry": snapshots[0 if number == 0 else 1]["entity_registry"],
             "source_policies": registry.public_manifest()}
         if fresh:
-            for raw in fresh:
-                document, consumed = verifier.verify_document(
-                    raw, calls[index:], validation_context=context, return_count=True)
-                if document is not None:
-                    cleaned.append(document)
-                index += consumed
+            with verifier.store.bound_result_reader() as read_bound_result:
+                for raw in fresh:
+                    document, consumed = verifier.verify_document(
+                        raw, calls[index:], validation_context=context, return_count=True,
+                        read_bound_result=read_bound_result)
+                    if document is not None:
+                        cleaned.append(document)
+                    index += consumed
         else:
             verifier.verify_empty(calls[index])
             index += 1
@@ -1006,21 +1026,7 @@ def verify_clean(replay, registry, archive, bundle, frontier, plan, snapshots, p
     _same(replay.value("clean.cross_validate"), {"documents": cleaned, "scoring_documents": scored, "stats": stats}, "clean.cross_validate")
     _same(replay.inputs["intelligence.freeze"], {"frontier_hash": frontier["manifest_sha256"],
         "documents": cleaned, "stats": stats}, "intelligence.freeze")
-    assessment = _normalized_assessment(assessment_rows(cleaned, plan))
-    _same(bundle["claims"], assessment["claims"], "intelligence.freeze")
-    _same(bundle["coverage"], assessment["coverage"], "intelligence.freeze")
-    gaps = [{**row, "reason": row.get("reason", "DETERMINISTIC_ASSESSMENT"), "required": cell["required"]}
-            for row, cell in zip(assessment["coverage"], plan["coverage_cells"], strict=True)]
-    observed = [{key: value for key, value in row.items() if key not in {"source_diagnostics", "source_reason"}}
-                for row in bundle["gaps"]]
-    _same(observed, gaps, "intelligence.freeze")
-    events = [event for event in archive.events(bundle["job_id"])
-              if event["sequence"] <= bundle["event_head"]["sequence"]]
-    _same(bundle["gaps"], _project_gaps(events), "intelligence.freeze")
-    missing = [row["cell_id"] for row in gaps if row["required"] and row["status"] != "present"]
-    _same(bundle["missing_required"], missing, "intelligence.freeze")
-    if bundle["state"] != ("partial" if missing else "completed"):
-        _fail("intelligence.freeze")
+    _verify_frozen_assessment(archive, bundle, plan, assessment_rows(cleaned, plan))
     verifier.verify_snapshot(replay.value("intelligence.freeze")["research_snapshot"], docs=cleaned,
         frontier=frontier, bundle=bundle, source_registry=registry.public_manifest())
     return cleaned, scored, stats
