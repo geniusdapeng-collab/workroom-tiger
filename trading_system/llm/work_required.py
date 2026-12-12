@@ -6,6 +6,7 @@ stage stream. Historical intelligence_required contracts remain unchanged.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -269,6 +270,80 @@ def _plan_tokens(llm, arguments):
         raise
 
 
+def _last_fitting_boundary(ends, fits):
+    left, right, best = 0, len(ends) - 1, None
+    while left <= right:
+        middle = (left + right) // 2
+        end = ends[middle]
+        if fits(end):
+            best, left = end, middle + 1
+        else:
+            right = middle - 1
+    return best
+
+
+def _structural_spans(content, boundaries, maximum, fits_segment):
+    """Keep existing deterministic graph identities whenever the old plan fits."""
+    spans, cursor = [], 0
+    for number in range(1, maximum + 1):
+        if cursor == len(content):
+            return spans
+        candidates = boundaries[bisect_right(boundaries, cursor):]
+        best = _last_fitting_boundary(candidates, lambda end: fits_segment(cursor, end, number))
+        if best is None:
+            return None
+        spans.append([cursor, best])
+        cursor = best
+    return spans if cursor == len(content) else None
+
+
+_NONSPACE = re.compile(r"\S")
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _fallback_spans(content, boundaries, maximum, fits_segment):
+    final_content_end = len(content.rstrip())
+    boundaries = [end for end in boundaries
+                  if end < final_content_end or end == len(content)]
+    spans, cursor, number = [], 0, 1
+    while cursor < len(content):
+        if number > maximum:
+            raise WorkUnitError("SEGMENT_LIMIT_EXCEEDED",
+                                "The original cannot fit the admitted segment count")
+        first_content = _NONSPACE.search(content, cursor)
+        if first_content is None:
+            raise WorkUnitError("SEGMENTS_INVALID", "No original text remains in this segment")
+        next_index = bisect_right(boundaries, first_content.start())
+
+        def fits(end):
+            return fits_segment(cursor, end, number)
+
+        best = _last_fitting_boundary(boundaries[next_index:], fits)
+        if best is None:
+            # Some parsed filings and tables have an entire oversized row with
+            # no sentence or newline boundary. Keep every original character,
+            # preferring a word boundary close to the fitting Unicode offset.
+            upper = min(boundaries[next_index], final_content_end)
+            best = _last_fitting_boundary(range(first_content.end(), upper), fits)
+            if best is None:
+                raise WorkUnitError("SEGMENT_WINDOW_EXCEEDED",
+                                    "Original text cannot fit the admitted model window")
+            nearby = _WHITESPACE.finditer(
+                content, max(first_content.end(), best - 256), best)
+            word_end = max((match.end() for match in nearby), default=best)
+            if word_end != best and fits(word_end):
+                best = word_end
+        next_content = _NONSPACE.search(content, best)
+        if (next_content is not None and next_content.start() > best
+                and not fits_segment(best, next_content.end(), number + 1)):
+            # Keep trailing whitespace with this segment when leaving it all
+            # to the next would prevent even its first text from fitting.
+            best = _last_fitting_boundary(range(best + 1, next_content.start() + 1), fits) or best
+        spans.append([cursor, best])
+        cursor, number = best, number + 1
+    return spans
+
+
 def plan_document_segments(llm, raw, target_ids, assessment, policy):
     """Return a deterministic whole-original segment plan only when required."""
     full = document_arguments("extract", raw, target_ids, assessment)
@@ -276,31 +351,19 @@ def plan_document_segments(llm, raw, target_ids, assessment, policy):
     limit = policy["segment_input_token_limit"]
     if full_tokens is not None and full_tokens <= limit:
         return None
+
+    def fits_segment(start, end, number):
+        if _NONSPACE.search(raw.content, start, end) is None:
+            return False
+        segment = _segment_raw(raw, start, end, number)
+        tokens = _plan_tokens(llm, document_arguments("extract", segment, target_ids, assessment))
+        return tokens is not None and tokens <= limit
+
     boundaries = _segment_boundaries(raw.content)
-    spans, cursor, number = [], 0, 1
-    while cursor < len(raw.content):
-        if number > policy["segment_max_count"]:
-            raise WorkUnitError("SEGMENT_LIMIT_EXCEEDED",
-                                "The original cannot fit the admitted segment count")
-        candidates = [value for value in boundaries if value > cursor]
-        if not candidates:
-            raise WorkUnitError("SEGMENTS_INVALID", "No legal structural boundary remains")
-        left, right, best = 0, len(candidates) - 1, None
-        while left <= right:
-            middle = (left + right) // 2
-            end = candidates[middle]
-            segment = _segment_raw(raw, cursor, end, number)
-            tokens = _plan_tokens(llm, document_arguments(
-                "extract", segment, target_ids, assessment))
-            if tokens is not None and tokens <= limit:
-                best, left = end, middle + 1
-            else:
-                right = middle - 1
-        if best is None or best <= cursor:
-            raise WorkUnitError("SEGMENT_WINDOW_EXCEEDED",
-                                "A complete structural segment cannot fit the admitted model window")
-        spans.append([cursor, best])
-        cursor, number = best, number + 1
+    maximum = policy["segment_max_count"]
+    spans = _structural_spans(raw.content, boundaries, maximum, fits_segment)
+    if spans is None:
+        spans = _fallback_spans(raw.content, boundaries, maximum, fits_segment)
     manifest = make_document_segments(
         raw.doc_id, raw.content, spans,
         context_characters=policy["segment_context_characters"],
@@ -332,8 +395,8 @@ def segment_summary_arguments(raw, segment_results, assessment):
     }
 
 
-def merged_annotation_limits(segment_count):
-    if type(segment_count) is not int or not 1 <= segment_count <= 64:
+def merged_annotation_limits(segment_count, policy):
+    if type(segment_count) is not int or not 1 <= segment_count <= policy["segment_max_count"]:
         raise WorkUnitError("SEGMENTS_INVALID", "Segment count is outside the admitted bound")
     return {
         "evidence_spans": 128 * segment_count,
@@ -500,6 +563,11 @@ def _run(llm, handlers, *, workers, resource_cost, unit_ids):
     if status["cancel_requested"]:
         raise WorkUnitError("TASK_CANCELLED", "Research scheduling was explicitly cancelled")
     if status["scope_state"] != "completed":
+        codes = {row["error_code"] for row in status["units"] if row["state"] == "failed"}
+        if "MODEL_BALANCE_INSUFFICIENT" in codes:
+            raise WorkUnitError("MODEL_BALANCE_INSUFFICIENT", "Required model provider balance is insufficient")
+        if "MODEL_OUTPUT_TRUNCATED" in codes:
+            raise WorkUnitError("MODEL_OUTPUT_TRUNCATED", "A required model stage reached its output ceiling")
         raise WorkUnitError("RESEARCH_UNITS_INCOMPLETE", "Research units are incomplete; inspect original ledger")
 
 
@@ -638,7 +706,7 @@ def clean_round(llm, docs, *, acquisition):
                     try:
                         merged = merge_segment_annotations(
                             raw, annotations, summary_zh=native["summary_zh"],
-                            limits=merged_annotation_limits(len(manifest["segments"])),
+                            limits=merged_annotation_limits(len(manifest["segments"]), policy),
                             target_ids=TARGET_IDS)
                         validate_annotation(merged, llm.execution.admitted_at,
                                             **validation_context)
@@ -802,7 +870,7 @@ def clean_round(llm, docs, *, acquisition):
                 raise ValueError("DOCUMENT_GLOBAL_REVIEW_MISMATCH")
             document = merge_segment_annotations(
                 raw, annotations, summary_zh=summary,
-                limits=merged_annotation_limits(len(segments)), target_ids=TARGET_IDS)
+                limits=merged_annotation_limits(len(segments), policy), target_ids=TARGET_IDS)
             validate_annotation(document, llm.execution.admitted_at, **validation_context)
             terminal = store.read_result(units["summary"])["dispositions"][raw.doc_id]
             if segment_reviews_accepted is not True or terminal["state"] != "eligible":

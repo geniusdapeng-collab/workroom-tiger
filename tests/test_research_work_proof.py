@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
 import json
+import re
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -119,7 +120,7 @@ def segmented_transport(monkeypatch, *, extract_mutation=None):
         if phase == "extract":
             content = payload["source"]["content"]
             quote = min((line.strip() for line in content.splitlines() if line.strip()),
-                        key=len, default=content[:1])
+                        key=len, default=content[:1])[:96]
             value = {"annotation": {
                 "tickers": [], "sentiment": "neutral", "sentiment_score": 0,
                 "events": [], "summary_zh": quote[:600], "relevance": 1,
@@ -159,14 +160,28 @@ def completed(observed, monkeypatch):
 
 
 @pytest.fixture
-def segmented_completed(observed, monkeypatch):
+def segmented_completed(observed, monkeypatch, request):
     from trading_system.research_work import _POLICY
     monkeypatch.setitem(_POLICY, "segment_input_token_limit", 5000)
     admission, policy, acquisition, client = prepare_proof_context(observed)
-    wires = segmented_transport(monkeypatch)
+    shape = getattr(request, "param", "structural")
+
+    def cite_each_row(value, payload):
+        rows = re.findall(r"Row[0-9]{5}", payload["source"]["content"])
+        value["annotation"]["evidence_spans"] = [
+            {"id": f"p{number}", "start": None, "end": None, "quote": quote}
+            for number, quote in enumerate(rows[:90], 1)
+        ]
+
+    wires = segmented_transport(monkeypatch,
+        extract_mutation=cite_each_row if shape == "rich_single_row" else None)
     content = "\n\n".join(
         f"Section {number}. Complete issuer disclosure paragraph with revenue "
         f"and risk evidence number {number}." for number in range(1, 401))
+    if shape in {"single_row", "rich_single_row"}:
+        content = " ".join(
+            f"Row{number:05d} 完整披露材料财务附注现金流项目不含标点"
+            for number in range(1, 401))
     original = raw(content=content)
     with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "segmented proof"}) as scope:
         documents = clean_round(client, [original], acquisition=acquisition)
@@ -314,6 +329,7 @@ def test_native_child_joins_rebuild_distinct_originals_and_accounting_without_io
     assert completed.replay.chat_accounting(other_model_io_count=0)["known_usage"]["total_tokens"] == 200
 
 
+@pytest.mark.parametrize("segmented_completed", ["structural", "single_row"], indirect=True)
 def test_segmented_document_proof_rebuilds_every_core_range_and_review(segmented_completed):
     fixture = segmented_completed
     assert len(fixture.documents) == 1
@@ -326,6 +342,23 @@ def test_segmented_document_proof_rebuilds_every_core_range_and_review(segmented
     summary = verifier.assert_complete()
     assert summary["document_count"] == 1 and summary["verified_units"] == consumed
     assert verifier.store.document_dispositions()["documents"][fixture.originals[0].doc_id]["state"] == "eligible"
+
+
+@pytest.mark.parametrize("segmented_completed", ["rich_single_row"], indirect=True)
+def test_segmented_document_over_annotation_bound_preserves_an_independent_gap(segmented_completed):
+    fixture = segmented_completed
+    assert fixture.documents == []
+    verifier = ResearchWorkProof(fixture.replay)
+    document, consumed = verifier.verify_document(
+        fixture.originals[0], fixture.joins,
+        validation_context=validation_context(fixture), return_count=True)
+    assert document is None and consumed == len(fixture.joins)
+    assert verifier.assert_complete()["document_count"] == 1
+    summary_unit = next(row for row in verifier.store.status()["units"]
+                        if row["spec"]["kind"] == "document.metadata_synthesis")
+    saved = verifier.store.read_result(summary_unit["unit_id"])
+    assert saved["value"]["output"]["error_code"] == "WORK_SPAN_BINDING_INVALID"
+    assert saved["dispositions"][fixture.originals[0].doc_id]["state"] == "unverifiable"
 
 
 def test_negative_review_is_verified_as_an_unverifiable_terminal(unreviewable):
@@ -596,7 +629,8 @@ def test_wire_reconstruction_rejects_plausible_but_different_annotation_prompt(c
         verifier.verify_chat("clean.llm_semantic", call, arguments)
 
 
-def full_research_fixture(tmp_path, monkeypatch):
+def full_research_fixture(tmp_path, monkeypatch, *, truncate_document=False,
+                          unresolved_source=False):
     from test_intelligence_workflow_v2 import answer, intelligence_fixture, semantic
 
     real_post = DeepSeekRequiredClient._post_json
@@ -619,12 +653,20 @@ def full_research_fixture(tmp_path, monkeypatch):
         clock=lambda: context.admitted_at.timestamp())
     monkeypatch.setattr(DeepSeekRequiredClient, "_post_json", real_post)
     calls, lock = [], Lock()
+    truncated_source = None
+    search_calls = 0
 
     def post(url, **kwargs):
         import hashlib
 
+        nonlocal truncated_source, search_calls
         wire = json.loads(kwargs["data"])
         if url.endswith("/v1/tools/search"):
+            with lock:
+                search_calls += 1
+                lose_response = unresolved_source and search_calls > 1
+            if lose_response:
+                raise requests.exceptions.Timeout("Fixture paid search response disappeared")
             key = hashlib.sha256(wire["query"].encode()).hexdigest()
             response = {"results": [{"url": "https://www.reuters.com/fixture/" + key,
                 "title": "TEST_FIXTURE research work " + key, "content": "Discovery text " + key,
@@ -634,7 +676,14 @@ def full_research_fixture(tmp_path, monkeypatch):
             content = wire["messages"][1]["content"]
             schema = json.loads(content.split("\nJSON schema:\n", 1)[1].split("\nJSON field guidance:\n", 1)[0])
             payload = json.loads(content.split("\n", 1)[1].split("\nJSON schema:\n", 1)[0])
+            truncated = False
             if payload.get("phase") == "extract":
+                if truncate_document:
+                    source_id = payload["source"]["id"]
+                    with lock:
+                        if truncated_source is None:
+                            truncated_source = source_id
+                        truncated = source_id == truncated_source
                 extracted = annotation()
                 extracted.update(events=[], subjects=[], evidence_spans=[], event_records=[], claims=[],
                     summary_zh="TEST_FIXTURE：原件没有可核验的产业链事实。")
@@ -650,7 +699,11 @@ def full_research_fixture(tmp_path, monkeypatch):
             with lock:
                 identifier = "full-research-fixture-" + str(len(calls) + 1)
                 calls.append((stage, url))
-            response = native(json.dumps(value, ensure_ascii=False), identifier)
+            if truncated:
+                response = native("{truncated assistant content", identifier)
+                response["choices"][0]["finish_reason"] = "length"
+            else:
+                response = native(json.dumps(value, ensure_ascii=False), identifier)
         value = Response(response)
         value.url, value.history = url, []
         return value
@@ -659,11 +712,14 @@ def full_research_fixture(tmp_path, monkeypatch):
     return context, root, args, admission, denied, calls
 
 
-def test_all_five_model_stages_and_source_children_pass_independent_full_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("truncate_document", [False, True])
+def test_all_five_model_stages_and_source_children_pass_independent_full_replay(
+        tmp_path, monkeypatch, truncate_document):
     import main
     from trading_system.llm.intelligence_proof import verify_intelligence_model
 
-    context, root, args, admission, denied, calls = full_research_fixture(tmp_path, monkeypatch)
+    context, root, args, admission, denied, calls = full_research_fixture(
+        tmp_path, monkeypatch, truncate_document=truncate_document)
     actual = main._daily(args, "yahoo", execution=context)
     context.assert_complete()
     atomic_json(root, "TEST_FIXTURE-result.json", asdict(actual.result), exclusive=True)
@@ -673,10 +729,51 @@ def test_all_five_model_stages_and_source_children_pass_independent_full_replay(
     assert summary["all_required_completed"] and all(summary["stage_counts"].values())
     accounting = summary["chat_accounting"]
     assert accounting["unknown_attempts"] == 0
-    assert accounting["known_native_attempts"] == summary["call_count"]
-    assert accounting["known_usage"]["total_tokens"] == summary["call_count"] * 50
-    assert len(calls) == summary["call_count"]
+    rejected = [attempt for attempt in accounting["observed_attempts"] if attempt["diagnostic"]]
+    assert [attempt["diagnostic"]["code"] for attempt in rejected] == (
+        ["MODEL_OUTPUT_TRUNCATED"] if truncate_document else [])
+    assert accounting["format_reanswers"] == 0
+    assert accounting["known_native_attempts"] == len(calls) == summary["call_count"] + len(rejected)
+    assert accounting["known_usage"]["total_tokens"] == len(calls) * 50
     assert denied == [] and actual.result.picks == []
+
+
+def test_full_replay_preserves_unresolved_source_gaps(tmp_path, monkeypatch):
+    import main
+    from trading_system.intelligence.archive import Archive
+    from trading_system.llm.intelligence_proof import _verify_frozen_assessment, verify_intelligence_model
+
+    context, root, args, admission, denied, _ = full_research_fixture(
+        tmp_path, monkeypatch, unresolved_source=True)
+    actual = main._daily(args, "yahoo", execution=context)
+    context.assert_complete()
+    result = asdict(actual.result)
+    acquisition = result["raw"]["intelligence"]
+    archive = Archive(root / "intelligence", readonly=True)
+    bundle = archive.bundle(acquisition["bundle"]["bundle_id"])
+    unresolved = [row for row in bundle["coverage"] if row["status"] == "source_unresolved"]
+    assert unresolved and all(row["reason"] == "RECONCILIATION_REQUIRED" for row in unresolved)
+    assert any(row["cell_id"] in bundle["missing_required"] for row in unresolved)
+    assert bundle["state"] == "partial" and bundle["usage"]["unreconciled_attempts"] == 1
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: pytest.fail("Proof attempted network"))
+    summary = verify_intelligence_model(root, result, admission)
+    assert summary["all_required_completed"] and summary["search_count"] == 1
+    assert denied == [] and not actual.result.picks
+
+    # A consistent edit to the copied coverage and gap summaries still cannot
+    # substitute an admitted but unrelated successful attempt for the source
+    # receipt which actually forced the terminal gap.
+    changed = deepcopy(bundle)
+    unrelated_ref = next(row["attempt_id"] for row in bundle["attempts"] if row["status"] == "completed")
+    for field in ("coverage", "gaps"):
+        row = next(item for item in changed[field] if item["cell_id"] == unresolved[0]["cell_id"])
+        row["attempt_refs"] = [unrelated_ref]
+        row["source_diagnostics"][-1]["attempt_refs"] = [unrelated_ref]
+    replay = _Replay(root, admission, scene_policy_path=None)
+    snapshot = replay.value("clean.llm_semantic")["acquisition"]
+    with pytest.raises(EvidenceInvalid) as error:
+        _verify_frozen_assessment(archive, changed, snapshot["plan"], snapshot["rounds"][-1]["assessment"])
+    assert error.value.stage == "intelligence.freeze"
 
 
 def failed_work_fixture(context, monkeypatch, *, second_unknown=False):
@@ -959,6 +1056,39 @@ def test_explicit_rejected_native_keeps_known_usage_without_success_or_format_re
         assert native_value["rejected_native"]["finish_reason"] == "length"
 
 
+@pytest.mark.parametrize("complete", [True, False])
+def test_native_balance_failure_retains_exact_http_accounting(observed, monkeypatch, complete):
+    from trading_system.research_work import _POLICY
+
+    monkeypatch.setitem(_POLICY, "document_workers", 1)
+    admission, policy, acquisition, client = prepare_proof_context(observed)
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["data"])
+        headers = None if complete else {"Content-Length": "712"}
+        reply = Response({"error": {"message": "fixture exhausted balance"}}, status=402, headers=headers)
+        reply.url, reply.history = url, []
+        return reply
+
+    monkeypatch.setattr(requests, "post", post)
+    with pytest.raises(WorkUnitError) as error:
+        with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "native HTTP 402"}):
+            clean_round(client, [raw("first"), raw("second")], acquisition=acquisition)
+    assert error.value.code == "MODEL_BALANCE_INSUFFICIENT"
+    states = [row["state"] for row in observed.research_work_store.status()["units"]
+              if row["spec"]["kind"] == "document.extract"]
+    assert sorted(states) == ["failed", "ready"]
+    result = partial_work_accounting(FixtureReplay(observed, admission, policy))
+    assert len(sent) == 1 and result["unknown_attempts"] == int(not complete)
+    assert result["requires_reconciliation"] is (not complete)
+    assert result["attempts"][0]["provider_response_id"] is None
+    assert result["attempts"][0]["usage_known"] is complete
+    assert result["attempts"][0]["native_observations"][0]["diagnostic"]["http_status"] == 402
+    expected = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0} if complete else None
+    assert result["known_usage"] == expected
+
+
 def test_native_rejection_marker_cannot_be_injected_into_old_policy_or_dropped_from_new(completed):
     from trading_system.llm.intelligence_proof import _partial_chat_request
 
@@ -1006,3 +1136,78 @@ def test_coherently_changed_report_run_id_cannot_relabel_its_admission():
     verify_report_identity({"run_id": "original-run"}, {"run_id": "original-run"}, admission)
     with pytest.raises(EvidenceInvalid):
         verify_report_identity({"run_id": "another-run"}, {"run_id": "another-run"}, admission)
+
+
+@pytest.mark.parametrize(("truncated_phase", "retry_already_used"), [
+    ("extract", False), ("document_review", False), ("extract", True),
+])
+def test_one_truncated_document_does_not_block_the_other_documents(
+        observed, monkeypatch, truncated_phase, retry_already_used):
+    if retry_already_used:
+        from trading_system.research_work import _POLICY
+        monkeypatch.setitem(_POLICY, "document_workers", 1)
+    admission, policy, acquisition, client = prepare_proof_context(observed)
+    docs = [raw("source-1"), raw("source-2")]
+    sent, lock = [], Lock()
+    truncated_source = "source-1"
+
+    def post(url, **kwargs):
+        nonlocal truncated_source
+        wire = json.loads(kwargs["data"])
+        user = wire["messages"][-1]["content"].split("\nJSON schema:\n", 1)[0]
+        payload = json.loads(user.split("\n", 1)[1])
+        source_id, phase = payload["source"]["id"], payload["phase"]
+        with lock:
+            sent.append((source_id, phase))
+            ordinal = len(sent)
+            if retry_already_used and ordinal == 1:
+                truncated_source = next(doc.doc_id for doc in docs if doc.doc_id != source_id)
+        if source_id == truncated_source and phase == truncated_phase:
+            value = native("{truncated assistant content", f"mixed-truncated-{ordinal}")
+            value["choices"][0]["finish_reason"] = "length"
+        elif retry_already_used and ordinal == 1:
+            value = native("{invalid assistant JSON", "mixed-retried-first")
+        else:
+            answer = {"annotation": annotation()} if phase == "extract" else review()
+            value = native(json.dumps(answer, ensure_ascii=False), f"mixed-ok-{ordinal}")
+        response = Response(value)
+        response.url, response.history = url, []
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "one truncated filing"}) as scope:
+        cleaned = clean_round(client, docs, acquisition=acquisition)
+        scope.output({"documents": cleaned})
+        joins = deepcopy(scope.io_calls)
+    intact_source = next(doc.doc_id for doc in docs if doc.doc_id != truncated_source)
+    assert [document.raw.doc_id for document in cleaned] == [intact_source]
+    assert sent.count((truncated_source, truncated_phase)) == 1
+    assert sent.count((intact_source, "extract")) == 1 + int(retry_already_used)
+    assert sent.count((intact_source, "document_review")) == 1
+    replay = FixtureReplay(observed, admission, policy)
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: pytest.fail("Proof attempted network"))
+    verifier = ResearchWorkProof(replay)
+    proof_context = validation_context(SimpleNamespace(acquisition=acquisition))
+    cursor, replayed = 0, []
+    for raw_document in docs:
+        document, consumed = verifier.verify_document(
+            raw_document, joins[cursor:], validation_context=proof_context, return_count=True)
+        cursor += consumed
+        if document is not None:
+            replayed.append(asdict(document))
+    assert replayed == [asdict(document) for document in cleaned]
+    assert cursor == len(joins)
+    dispositions = verifier.store.document_dispositions()["documents"]
+    assert dispositions[truncated_source]["state"] == "unverifiable"
+    assert dispositions[intact_source]["state"] == "eligible"
+    rejected_attempts = [item for item in replay.chat_observations if item["diagnostic"]]
+    assert sorted((item["diagnostic"]["code"], item["diagnostic"]["json_stage"])
+                  for item in rejected_attempts) == (
+        [("INVALID_RESPONSE_JSON", "assistant_content"), ("MODEL_OUTPUT_TRUNCATED", "http_envelope")]
+        if retry_already_used else [("MODEL_OUTPUT_TRUNCATED", "http_envelope")])
+    assert replay.counts["clean.llm_semantic"] == len(sent) - 1 - int(retry_already_used)
+    summary = verifier.assert_complete()
+    assert summary["verified_units"] == 4 and summary["document_count"] == 2
+    assert summary["native_count"] == len(sent)
+    assert summary["format_reanswers"] == int(retry_already_used)
+    assert summary["known_usage"]["total_tokens"] == 50 * len(sent)

@@ -173,6 +173,23 @@ test("Status query may report failed business state successfully, but wait and r
   assert.equal(wait.operation_ok, false); assert.equal(wait.error.code, "RUN_INCOMPLETE"); assert.equal(wait.run_id, RUN_ID);
 });
 
+for (const code of ["SEGMENT_WINDOW_EXCEEDED", "SEGMENT_LIMIT_EXCEEDED",
+  "MODEL_BALANCE_INSUFFICIENT", "MODEL_OUTPUT_TRUNCATED"]) {
+  test(`${code} keeps its native business exit and original run`, async (t) => {
+    const fixture = await runnerFixture(t, `
+const error = {code:${JSON.stringify(code)},message:'Research stopped at a documented limit',run_id:RUN_ID,
+  stage:'clean.llm_semantic',retryable:false,details_ref:'engine-result.json'};
+send(result(operation,{operation_ok:false,status:'failed',data:{idempotent_replay:true},error}),8);`);
+    const replay = await invokeWorkflow("run", REQUEST, fixture.options);
+    assert.equal(replay.operation_ok, false);
+    assert.equal(replay.status, "failed");
+    assert.equal(replay.run_id, RUN_ID);
+    assert.equal(replay.error.code, code);
+    assert.equal(replay.data.idempotent_replay, true);
+    assert.equal(exitCode(replay), 8);
+  });
+}
+
 test("E11/B08: stdout/stderr floods and spawn ENOENT return bounded failures, never partial success", async (t) => {
   for (const [body, expected] of [
     ["process.stdout.write('x'.repeat(1100000));setInterval(()=>{},1000);", "RESULT_INVALID"],

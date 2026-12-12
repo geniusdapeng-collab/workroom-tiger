@@ -125,7 +125,10 @@ def normalize_annotation(raw, native, target_ids, *, limits=None) -> StructuredD
     # A quote that is missing or ambiguous still fails closed below.
     for span in document.evidence_spans:
         span["start"] = span["end"] = None
-    spans, errors = _resolve_spans(document)
+    try:
+        spans, errors = _resolve_spans(document)
+    except ValueError as error:
+        raise ValueError("WORK_SPAN_BINDING_INVALID:" + str(error)) from error
     if errors:
         raise ValueError("WORK_SPAN_BINDING_INVALID:" + ",".join(sorted(set(errors.values()))))
     # Fill only the unique exact location already proved above. The response

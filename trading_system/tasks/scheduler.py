@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_C
 from threading import Event, Lock, get_ident
 import time
 
+from ..redline.model_diagnostics import model_failure_diagnostic
 from .contracts import UnitResult, UnitSpec, WorkUnitError, detached, timestamp_number, identifiers
 from .context import UnitContext
 
@@ -26,6 +27,11 @@ _CLAIM_CANDIDATE_BATCH = 128
 
 def _handler_error_code(error):
     """Keep only a closed, value-free validation code from handler failures."""
+    diagnostic = model_failure_diagnostic(error) or {}
+    if diagnostic.get("code") == "HTTP_ERROR" and diagnostic["http_status"] == 402:
+        return "MODEL_BALANCE_INSUFFICIENT"
+    if diagnostic.get("code") == "MODEL_OUTPUT_TRUNCATED":
+        return "MODEL_OUTPUT_TRUNCATED"
     if isinstance(error, WorkUnitError):
         return error.code
     if isinstance(error, ValueError):
@@ -67,6 +73,8 @@ class Coordinator:
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tiger-unit")
         self._futures = {}
         self._clients, self._client_lock = [], Lock()
+        self._lease_lock = Lock()
+        self._balance_exhausted = Event()
         self._stop_observing = Event()
         self._handlers, self._validators = {}, {}
         self._summary_cache, self._summary_at = None, 0.0
@@ -150,6 +158,9 @@ class Coordinator:
                     context.publish_result(value, validator=validator)
             except BaseException as error:
                 code = _handler_error_code(error)
+                if code == "MODEL_BALANCE_INSUFFICIENT":
+                    with self._lease_lock:
+                        self._balance_exhausted.set()
                 try:
                     self.store.fail(lease, code, retryable=code in {
                         "STORE_BUSY", "RESOURCE_COST_INVALID",
@@ -162,23 +173,34 @@ class Coordinator:
         finally:
             self._release_resources(cost)
 
+    def _claim_with_available_balance(self, operation):
+        # A 402 latches this coordinator before the next claim. A lease
+        # already granted under the lock may finish without being replaced.
+        with self._lease_lock:
+            if self._balance_exhausted.is_set():
+                return None
+            return operation()
+
     def _next_lease(self):
         if not self.resource_capacity and self.unit_ids is None:
             owner = "coordinator-" + str(self._owner)
             lease = self._retry_store_busy(
-                lambda: self.store.claim_ready(owner, lease_seconds=self.lease_seconds))
+                lambda: self._claim_with_available_balance(
+                    lambda: self.store.claim_ready(owner, lease_seconds=self.lease_seconds)))
             if lease is not None:
                 self._mark_state(lease.unit_id, "running")
             return lease, {}
         owner = "coordinator-" + str(self._owner)
         after_rowid = 0
-        while True:
+        while not self._balance_exhausted.is_set():
             rows = self._retry_store_busy(
                 lambda: self.store.ready_candidates(
                     after_rowid=after_rowid, limit=_CLAIM_CANDIDATE_BATCH))
             if not rows:
                 return None, {}
             for row in rows:
+                if self._balance_exhausted.is_set():
+                    return None, {}
                 after_rowid = row["_rowid"]
                 if self.unit_ids is not None and row["unit_id"] not in self.unit_ids:
                     continue
@@ -200,8 +222,9 @@ class Coordinator:
                     continue
                 lease = None
                 try:
-                    lease = self._retry_store_busy(lambda: self.store.claim(
-                        row["unit_id"], owner, lease_seconds=self.lease_seconds))
+                    lease = self._retry_store_busy(
+                        lambda: self._claim_with_available_balance(
+                            lambda: self.store.claim(row["unit_id"], owner, lease_seconds=self.lease_seconds)))
                     if lease is None:
                         continue
                     self._mark_state(lease.unit_id, "running")
@@ -239,7 +262,7 @@ class Coordinator:
             self._refresh_unit(unit_id)
         if self._stop_observing.is_set():
             return self._status()
-        while len(self._futures) < self.max_workers:
+        while len(self._futures) < self.max_workers and not self._balance_exhausted.is_set():
             lease, cost = self._next_lease()
             if lease is None:
                 break

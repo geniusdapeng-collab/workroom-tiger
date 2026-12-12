@@ -6,7 +6,7 @@ No provider callback or semantic validator runs while a write lock is held.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 import os
 import sqlite3
@@ -318,6 +318,17 @@ class WorkStore:
         if not isinstance(specs, (list, tuple)) or not specs or not all(isinstance(spec, UnitSpec) for spec in specs):
             raise WorkUnitError("PLAN_INVALID", "An explicit nonempty unit graph is required")
         ordered = [spec.to_dict() for spec in specs]
+        originals = detached(originals)
+        self._check_plan_scope(ordered, originals)
+        return {"schema": PLAN_SCHEMA, "manifest_sha256": self.manifest_sha256,
+                "revision": revision, "previous_plan_sha256": previous_plan_sha256,
+                "units": sorted(ordered, key=lambda spec: spec["unit_id"]),
+                "originals": sorted(originals, key=lambda row: row["id"])}
+
+    @staticmethod
+    def _check_plan_scope(ordered, originals):
+        if not ordered:
+            raise WorkUnitError("PLAN_INVALID", "An explicit nonempty unit graph is required")
         names = [spec["unit_id"] for spec in ordered]
         if len(names) != len(set(names)):
             raise WorkUnitError("PLAN_INVALID", "Duplicate unit identity")
@@ -335,7 +346,6 @@ class WorkStore:
             visited.add(name)
         for name in names:
             visit(name)
-        originals = detached(originals)
         if type(originals) is not list:
             raise WorkUnitError("PLAN_INVALID", "Original document manifest is required")
         original_ids = []
@@ -344,15 +354,11 @@ class WorkStore:
                 raise WorkUnitError("PLAN_INVALID", "Invalid original document identity")
             original_ids.append(identifier(row["id"], "document"))
             hash_value(row["sha256"])
+        original_scope = set(original_ids)
         terminal = [name for spec in ordered for name in spec["terminal_documents"]]
-        if (len(original_ids) != len(set(original_ids)) or sorted(terminal) != sorted(original_ids)
-                or any(not set(spec["document_ids"]) <= set(original_ids) for spec in ordered)):
+        if (len(original_ids) != len(original_scope) or sorted(terminal) != sorted(original_ids)
+                or any(not set(spec["document_ids"]) <= original_scope for spec in ordered)):
             raise WorkUnitError("PLAN_INVALID", "Every original requires exactly one terminal unit")
-        value = {"schema": PLAN_SCHEMA, "manifest_sha256": self.manifest_sha256,
-                 "revision": revision, "previous_plan_sha256": previous_plan_sha256,
-                 "units": sorted(ordered, key=lambda spec: spec["unit_id"]),
-                 "originals": sorted(originals, key=lambda row: row["id"])}
-        return value
 
     @staticmethod
     def _new_unit(spec):
@@ -840,9 +846,10 @@ class WorkStore:
         self._commit_result(lease, ref, deps)
         return ref
 
-    def _result_validation_snapshot(self, unit_id):
+    def _result_validation_snapshot(self, unit_id, *, connection=None, original_hashes=None):
         """Load only one result's dependency closure and terminal originals."""
-        with self._tx() as connection:
+        transaction = self._tx() if connection is None else nullcontext(connection)
+        with transaction as connection:
             target = self._row(connection, "units", unit_id)
             if target is None:
                 raise WorkUnitError("UNIT_MISSING", "Work-unit does not exist")
@@ -860,7 +867,9 @@ class WorkStore:
             documents = sorted({name for row in units.values()
                                 for name in row["spec"]["terminal_documents"]})
             originals = {}
-            if documents:
+            if original_hashes is not None:
+                originals = {name: original_hashes[name] for name in documents if name in original_hashes}
+            elif documents:
                 for offset in range(0, len(documents), 512):
                     batch = documents[offset:offset + 512]
                     placeholders = ",".join("?" for _ in batch)
@@ -872,9 +881,10 @@ class WorkStore:
                         batch,
                     ).fetchall()
                     originals.update({row[0]: row[1] for row in rows})
-                if set(originals) != set(documents):
-                    raise WorkUnitError("PLAN_INVALID", "Terminal originals are missing from the plan")
-        return {"units": units, "originals": originals, "memo": {}, "visiting": set()}
+            if set(originals) != set(documents):
+                raise WorkUnitError("PLAN_INVALID", "Terminal originals are missing from the plan")
+        return {"units": units, "originals": originals, "memo": {}, "visiting": set(),
+                "retain_values": True}
 
     def _commit_result(self, lease, ref, dependency_results):
         with self._tx(write=True) as connection:
@@ -895,7 +905,8 @@ class WorkStore:
 
         Each reused artifact is still read and rehashed. Shared dependencies
         and the complete plan are decoded once per recovery pass rather than
-        once for every path through a DAG.
+        once for every path through a DAG. Graph-wide callers only need
+        dispositions from previously checked artifacts.
         """
         if projections is None:
             with self._tx() as connection:
@@ -906,7 +917,7 @@ class WorkStore:
             plan = next(row["value"] for row in projections["meta"] if row["key"] == "plan")
         return {"units": {row["unit_id"]: row for row in units}, "plan": plan,
                 "originals": {} if plan is None else {row["id"]: row["sha256"] for row in plan["originals"]},
-                "memo": {}, "visiting": set()}
+                "memo": {}, "visiting": set(), "retain_values": False}
 
     def _read_result_from(self, unit_id, snapshot):
         if unit_id in snapshot["memo"]:
@@ -939,12 +950,45 @@ class WorkStore:
                 raise WorkUnitError("DISPOSITION_INVALID", "Saved document disposition differs")
             plain_label(disposition["reason"], "disposition reason")
         snapshot["visiting"].remove(unit_id)
+        if not snapshot["retain_values"]:
+            value = {"dispositions": value["dispositions"]}
         snapshot["memo"][unit_id] = value
         return value
 
     def read_result(self, unit_id):
+        return self.read_bound_result(unit_id)[1]
+
+    def read_bound_result(self, unit_id):
         identifier(unit_id, "unit")
-        return self._read_result_from(unit_id, self._result_validation_snapshot(unit_id))
+        snapshot = self._result_validation_snapshot(unit_id)
+        result = self._read_result_from(unit_id, snapshot)
+        return snapshot["units"][unit_id]["result_ref"], result
+
+    @contextmanager
+    def bound_result_reader(self):
+        """Verify results against one SQLite snapshot during a completed proof round."""
+        with ExitStack() as stack:
+            connection = stack.enter_context(self._tx())
+            original_hashes = dict(connection.execute(
+                "SELECT json_extract(item.value,'$.id'),json_extract(item.value,'$.sha256') "
+                "FROM meta,json_each(meta.value,'$.originals') AS item WHERE meta.key='plan'"
+            ))
+
+            def read(unit_id):
+                identifier(unit_id, "unit")
+                try:
+                    snapshot = self._result_validation_snapshot(
+                        unit_id, connection=connection, original_hashes=original_hashes)
+                except sqlite3.Error as exc:
+                    raise self._error(exc) from None
+                result = self._read_result_from(unit_id, snapshot)
+                return snapshot["units"][unit_id]["result_ref"], result
+
+            try:
+                yield read
+            finally:
+                # End this read-only transaction without converting errors from the proof.
+                stack.close()
 
     def fail(self, lease, error_code, *, retryable=False):
         identifier(error_code, "error code")
@@ -1194,21 +1238,34 @@ class WorkStore:
                 "held_reservations": [{"attempt_id": row["attempt_id"], **row["reservation"]}
                                       for row in attempts if row["state"] not in {"settled", "not_sent"}]}
 
-    def verify(self):
-        with self._tx() as connection:
-            projections = {table: self._rows(connection, table) for table in TABLES}
-            events = list(connection.execute("SELECT sequence,payload,event_sha256 FROM events ORDER BY sequence"))
-            if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise WorkUnitError("STORE_INVALID", "SQLite integrity check failed")
+    def _verify_plan_revision(self, plan, previous):
+        expected_revision = 1 if previous is None else previous["revision"] + 1
+        # Both plans have already been decoded by strict_json. The same
+        # canonical hash does not require another copy of the earlier plan.
+        expected_hash = None if previous is None else digest(json_bytes(previous))
+        if plan["revision"] != expected_revision or plan["previous_plan_sha256"] != expected_hash:
+            raise WorkUnitError("PLAN_INVALID", "Work-unit plan revision chain differs")
+        if previous is not None:
+            new_units = {spec["unit_id"]: spec for spec in plan["units"]}
+            new_originals = {item["id"]: item for item in plan["originals"]}
+            if (any(new_units.get(spec["unit_id"]) != spec for spec in previous["units"])
+                    or any(new_originals.get(item["id"]) != item for item in previous["originals"])):
+                raise WorkUnitError("PLAN_IMMUTABLE", "A work-unit plan revision replaced earlier scope")
+        for spec in plan["units"]:
+            UnitSpec.from_dict(spec)
+        self._check_plan_scope(plan["units"], plan["originals"])
+
+    def _replay_events(self, events):
         replay = {table: {} for table in TABLES}
         previous = None
         previous_plan = None
-        for expected_sequence, (sequence, raw, checksum) in enumerate(events, 1):
+        event_count = 0
+        for event_count, (sequence, raw, checksum) in enumerate(events, 1):
             payload = strict_json(raw)
             if (type(payload) is not dict or set(payload) != {"schema", "manifest_sha256", "sequence",
                     "previous_event_sha256", "kind", "at", "changes"}
                     or type(payload["changes"]) is not dict
-                    or sequence != expected_sequence or payload.get("sequence") != sequence
+                    or sequence != event_count or payload.get("sequence") != sequence
                     or payload.get("schema") != EVENT_SCHEMA or payload.get("manifest_sha256") != self.manifest_sha256
                     or payload.get("previous_event_sha256") != previous or digest(json_bytes(payload)) != checksum):
                 raise WorkUnitError("EVENT_CHAIN_INVALID", "Work-unit event chain differs")
@@ -1220,26 +1277,27 @@ class WorkStore:
                     if set(row) != set(columns):
                         raise WorkUnitError("EVENT_CHAIN_INVALID", "Work-unit projection schema differs")
                     if table == "meta" and row["key"] == "plan" and row["value"] is not None:
-                        new_plan = row["value"]
-                        expected_revision = 1 if previous_plan is None else previous_plan["revision"] + 1
-                        expected_previous = None if previous_plan is None else value_hash(previous_plan)
-                        if (new_plan["revision"] != expected_revision
-                                or new_plan["previous_plan_sha256"] != expected_previous):
-                            raise WorkUnitError("PLAN_INVALID", "Work-unit plan revision chain differs")
-                        if previous_plan is not None:
-                            new_units = {spec["unit_id"]: spec for spec in new_plan["units"]}
-                            new_originals = {item["id"]: item for item in new_plan["originals"]}
-                            if (any(new_units.get(spec["unit_id"]) != spec for spec in previous_plan["units"])
-                                    or any(new_originals.get(item["id"]) != item for item in previous_plan["originals"])):
-                                raise WorkUnitError("PLAN_IMMUTABLE", "A work-unit plan revision replaced earlier scope")
-                        self._plan_value([UnitSpec.from_dict(spec) for spec in new_plan["units"]],
-                                         new_plan["originals"], revision=new_plan["revision"],
-                                         previous_plan_sha256=new_plan["previous_plan_sha256"])
-                        previous_plan = new_plan
+                        self._verify_plan_revision(row["value"], previous_plan)
+                        previous_plan = row["value"]
                     replay[table][row[key]] = row
             previous = checksum
-        if not events or any(sorted(replay[table].values(), key=lambda row: row[TABLES[table][0]]) != projections[table] for table in TABLES):
-            raise WorkUnitError("PROJECTION_INVALID", "Work-unit projection differs from its event chain")
+            del raw, payload
+        return replay, event_count, previous
+
+    def verify(self):
+        # Hold one WAL read snapshot for history and projections without
+        # retaining the raw history alongside its decoded state.
+        with self._tx() as connection:
+            if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise WorkUnitError("STORE_INVALID", "SQLite integrity check failed")
+            events = connection.execute("SELECT sequence,payload,event_sha256 FROM events ORDER BY sequence")
+            replay, event_count, previous = self._replay_events(events)
+            projections = {}
+            for table, (key, _) in TABLES.items():
+                actual = self._rows(connection, table)
+                if not event_count or sorted(replay.pop(table).values(), key=lambda row: row[key]) != actual:
+                    raise WorkUnitError("PROJECTION_INVALID", "Work-unit projection differs from its event chain")
+                projections[table] = actual
         if next(row["value"] for row in projections["meta"] if row["key"] == "manifest") != self.manifest:
             raise WorkUnitError("MANIFEST_MISMATCH", "Work-unit manifest differs")
         result_snapshot = self._result_snapshot(projections)
@@ -1272,6 +1330,6 @@ class WorkStore:
                     or native["request_sha256"] != attempts[row["attempt_id"]]["request_ref"]["sha256"]):
                 raise WorkUnitError("ATTEMPT_MISMATCH", "Native task receipt belongs to another intent")
         documents = self._document_dispositions_from(result_snapshot)
-        return {"schema": CONTRACT, "manifest_sha256": self.manifest_sha256, "event_count": len(events),
+        return {"schema": CONTRACT, "manifest_sha256": self.manifest_sha256, "event_count": event_count,
                 "last_event_sha256": previous, "unit_count": len(projections["units"]),
                 "document_count": documents["admitted"]}

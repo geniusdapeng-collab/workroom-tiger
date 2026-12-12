@@ -184,6 +184,86 @@ def test_structural_segment_plan_covers_every_original_character_without_truncat
     assert caught.value.code == "SEGMENT_LIMIT_EXCEEDED"
 
 
+@pytest.mark.parametrize("text", [
+    "Long table of significant figures without sentence markers " * 8,
+    "财务资料甲乙丙丁㈱📄１２３" * 22,
+    ("名称" * 32) + "\n" + ("数据" * 32) + "\n结尾",
+    "Revenue 1\n" + ("\t" * 80) + "Revenue 2",
+    "Revenue 1\n\n" + ("\t" * 42) + "\nRevenue 2",
+])
+def test_oversized_structure_is_split_without_losing_any_source_bytes(text):
+    from hashlib import sha256
+    from trading_system.llm.work_required import document_arguments, plan_document_segments
+    from trading_system.research_work import research_work_policy
+
+    class Planner:
+        def plan_chat(self, **arguments):
+            source = arguments["public_payload"]["source"]
+            return {}, 8 + len(source["content"].encode("utf-8")), 1
+
+    planner = Planner()
+    original = raw(content=text)
+    policy = research_work_policy()
+    policy["segment_input_token_limit"] = 60
+    manifest, segments = plan_document_segments(planner, original, ["XLK"], {}, policy)
+    assert manifest["complete"] is True
+    assert "".join(segment.content for segment in segments).encode() == text.encode()
+    assert manifest["source_sha256"] == sha256(text.encode()).hexdigest()
+    assert len(segments) > 1
+    for row, segment in zip(manifest["segments"], segments, strict=True):
+        assert row["sha256"] == sha256(segment.content.encode()).hexdigest()
+        assert segment.content == text[row["start"]:row["end"]]
+        assert planner.plan_chat(**document_arguments("extract", segment, ["XLK"], {}))[1] <= 60
+    assert plan_document_segments(planner, original, ["XLK"], {}, policy) == (manifest, segments)
+
+
+def test_document_segment_fallback_preserves_preexisting_complete_plan():
+    from trading_system.llm.work_required import plan_document_segments
+    from trading_system.research_work import research_work_policy
+
+    class Planner:
+        def plan_chat(self, **arguments):
+            body = arguments["public_payload"]["source"]["content"]
+            # Simulate request BPE counts which dip when trailing text
+            # changes the serialized segment payload.
+            return {}, 61 if body in {"Head.\nBody\n\n", "Head.\nBody\n\n  "} and (
+                body.endswith("\n") or arguments["public_payload"]["source"]["id"] == "source-1"
+            ) else 59, 1
+
+    original = raw(content="Head.\nBody\n\n  ")
+    policy = {**research_work_policy(), "segment_input_token_limit": 60}
+    manifest, segments = plan_document_segments(Planner(), original, ["XLK"], {}, policy)
+    assert [segment.content for segment in segments] == ["Head.\n", "Body\n\n  "]
+    assert [(row["start"], row["end"]) for row in manifest["segments"]] == [(0, 6), (6, 14)]
+
+
+def test_document_segment_fallback_does_not_expand_admitted_token_window():
+    from trading_system.llm.work_required import plan_document_segments
+    from trading_system.research_work import research_work_policy
+
+    class Planner:
+        def plan_chat(self, **arguments):
+            return {}, 61, 1
+
+    policy = research_work_policy()
+    policy["segment_input_token_limit"] = 60
+    with pytest.raises(ValueError) as caught:
+        plan_document_segments(Planner(), raw(content="text too large"), ["XLK"], {}, policy)
+    assert caught.value.code == "SEGMENT_WINDOW_EXCEEDED"
+
+
+def test_merged_annotations_use_each_frozen_policy_segment_bound():
+    from trading_system.llm.work_required import merged_annotation_limits
+    from trading_system.research_work import research_work_policy
+
+    policy = research_work_policy()
+    assert merged_annotation_limits(64, policy)["claims"] == 128 * 64
+    with pytest.raises(ValueError, match="outside the admitted bound"):
+        merged_annotation_limits(65, policy)
+    with pytest.raises(ValueError, match="outside the admitted bound"):
+        merged_annotation_limits(3, {**policy, "segment_max_count": 2})
+
+
 def test_frozen_source_index_keeps_every_version_without_invented_publication():
     from trading_system.research_snapshot import research_source_index
     from dataclasses import replace

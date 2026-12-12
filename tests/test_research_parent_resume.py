@@ -21,7 +21,7 @@ from trading_system.redline.execution import (EvidenceWriteError, ExecutionPolic
 from trading_system.research_work import research_work_policy, attach_research_work
 from trading_system import research_resume as resume
 from trading_system.research_replay import restore_provider_value, read_io_journal
-from trading_system.tasks import UnitSpec
+from trading_system.tasks import UnitSpec, WorkStore
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +73,30 @@ def test_parent_history_reuses_the_already_verified_event_proof(tmp_path, monkey
     monkeypatch.setattr("trading_system.tasks.store.WorkStore", Store)
     value = resume._history_value(run, admission, policy, proof=proof)
     assert value["event_tail_sha256"] == proof["last_event_sha256"]
+
+
+def test_parent_history_verifies_the_work_store_once(tmp_path, monkeypatch):
+    _state, run, admission, policy = prepared_parent(tmp_path)
+    execution = parent_context(run, admission, policy)
+    with execution.step("daily.preflight", {"TEST_FIXTURE": "input"}) as scope:
+        scope.output({"TEST_FIXTURE": "output"})
+    store = execution.research_work_store
+    store.plan([UnitSpec("u", "TEST_FIXTURE", {},
+                         {"schema": "TEST_FIXTURE/v1", "validator": "TEST_FIXTURE/v1"})], originals=[])
+    proof = {"event_count": 2, "stage_count": 1, "last_event_sha256": "a" * 64,
+             "degraded": [], "evidence_refs": []}
+    verify = WorkStore.verify
+    verified = []
+
+    def count_verification(current):
+        result = verify(current)
+        verified.append(result)
+        return result
+
+    monkeypatch.setattr(WorkStore, "verify", count_verification)
+    value = resume._history_value(run, admission, policy, proof=proof)
+    assert len(verified) == 1
+    assert value["work_store_event_tail_sha256"] == verified[0]["last_event_sha256"]
 
 
 def test_parent_history_verification_reuses_prepared_value(tmp_path, monkeypatch):
