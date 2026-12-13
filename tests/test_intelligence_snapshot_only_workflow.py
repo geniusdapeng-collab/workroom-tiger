@@ -63,6 +63,17 @@ def original_archive(root, registry, cutoff):
 def snapshot_fixture(tmp_path, patch, *, failure_stage=None, authoritative=False):
     execution, root, args, provider, denied, calls = intelligence_fixture(
         tmp_path, patch, failure_stage=failure_stage, authoritative=authoritative)
+    if authoritative:
+        # This provider generates weekdays, including US cash-market holidays.
+        # Remove synthetic holiday bars before either benchmark or stock is frozen.
+        from trading_system.market_close import scheduled_open
+        weekday_bars = provider.ohlcv
+
+        def session_bars(ticker, days=400):
+            frame = weekday_bars(ticker, days)
+            return frame.loc[[scheduled_open(day) is not None for day in frame.index.date]]
+
+        patch.setattr(provider, "ohlcv", session_bars)
     old_packet = read_json(root, "intelligence-input.json")
     prior = original_archive(tmp_path / "prior-original", default_registry(old_packet["config"]), execution.admitted_at)
     config = {**old_packet["config"], "acquisition_mode": "snapshot_only"}
@@ -226,6 +237,10 @@ def test_snapshot_authoritative_paper_replays_original_ledger_and_model_proofs(t
     output = main._daily(args, "yahoo", execution=execution)
     execution.assert_complete()
     result = asdict(output.result)
+    from test_strict_daily_core import stage_value
+    frontier = stage_value(execution, root, "intelligence.frontier")
+    assert frontier["swing_policy"] == result["raw"]["swing_policy"] == "us-short-swing-v1"
+    assert "AAPL" in frontier["symbols"] and frontier["rank_audit"]["AAPL"]["hard_filter"] == "pass"
     admission = {"clock": frozen_clock(execution.admitted_at), "parent": None}
     assert proof.verify_intelligence_model(root, result, admission) == result["raw"]["model"]
     assert verify_paper_execution(root, admission, result, output.sim_state)["contract"] == "tiger.paper-execution.v1"

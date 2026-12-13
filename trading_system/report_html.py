@@ -30,7 +30,9 @@ from .report import (
 )
 from .recommendation_views import price_chart, history_section
 from .stock_labels import stock_label, directory
-from .selection_opinions import METHOD, selection_opinions
+from .selection_opinions import METHOD, REASONS, SWING_SETUPS, selection_opinions
+from .short_swing import SWING_POLICY, enabled as swing_enabled
+from .stats import closed_stats, net_outcome
 from .research_status import AXIS_LABELS, GATE_LABELS, GATE_STATES, state_label
 
 try:  # AI 生成美术资源（老虎全球资产管理头图 / 产业链主题产品图，内嵌 base64，零外链）
@@ -183,6 +185,41 @@ def _number(value) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
+def _display(value, spec: str = "g", suffix: str = "", *, missing: str = "—") -> str:
+    number = _number(value)
+    return format(number, spec) + suffix if number is not None else missing
+
+
+def _rate(value) -> str:
+    return _display(value, ".1%", missing="暂无结果")
+
+
+def _journal_view(entries, stats, *, swing):
+    """Version-scoped views must never re-label legacy hypotheses as paper fills."""
+    if not swing and (stats or {}).get("accounting_basis") != "paper_execution":
+        return entries, stats
+    rows = [e for e in entries or [] if e.get("accounting_basis") == "paper_execution"
+            and (not swing or e.get("swing_policy") == SWING_POLICY)]
+    if not swing:
+        return rows, stats
+    if entries is None:
+        # A historical account total alone cannot establish a version-specific outcome.
+        group = ((stats or {}).get("by_policy") or {}).get(SWING_POLICY, {})
+        return [], {"closed": group.get("n", 0), "win_rate": group.get("win_rate"),
+                    "expectancy_r": group.get("avg_r")}
+    closed = [e for e in rows if e.get("status") == "closed"]
+    if any(_number(e.get("pnl_usd")) is None or _number(e.get("r")) is None for e in closed):
+        raise ValueError("新版纸面平仓缺少有效净美元或净 R，无法展示胜率")
+    losses = -math.fsum(min(e["pnl_usd"], 0) for e in closed)
+    gains = math.fsum(max(e["pnl_usd"], 0) for e in closed)
+    return rows, {**closed_stats(closed), "profit_factor": gains / losses if losses else None}
+
+
+def _pending_count(entries):
+    return sum(e.get("status") == "pending" or
+               (e.get("status") == "open" and e.get("entry") is None) for e in entries)
+
+
 def _radar_svg(dims: dict, size: int = 300) -> str:
     """市场环境五维雷达图。dims: {key: DimensionScore/dict}，取 score 0-10。"""
     items = [(_DIM_ZH.get(k, k), _number(_get(v, "score")))
@@ -269,7 +306,8 @@ def _transmission_svg(sig: dict) -> str:
 
 def _r_curve_svg(entries: list[dict], width: int = 560, height: int = 120) -> str:
     """胜率追踪：逐笔 R 累积迷你曲线。"""
-    closed = [e for e in entries if e.get("r") is not None]
+    closed = sorted((e for e in entries if e.get("status") == "closed" and e.get("r") is not None),
+                    key=lambda e: e.get("exit_date") or "")
     if len(closed) < 2:
         return ""
     cum, ys = 0.0, [0.0]
@@ -582,7 +620,7 @@ def _rationale_detail(r: "PipelineResult", pick, cand, sec, chain, tech_hit) -> 
                      key=lambda x: x[1], default=None)
         b.append(_kv("板块热度", f"{_etf_zh(sec.etf)} <b>{sec.shs}/10</b> —— "
                                 f"近 20 日相对大盘 {sec.r20:+.1f}%，板块内 "
-                                f"{sec.breadth:.0f}% 个股处于中期上升趋势（健康线 60%）"))
+                                f"{_display(sec.breadth, '.0f', '%', missing='广度待核')} 个股处于中期上升趋势（健康线 60%）"))
         if driver:
             b.append(_kv("主要驱动", _FACTOR_ZH.get(driver[0], driver[0])))
         if ra:
@@ -699,8 +737,83 @@ def _pick_context(r: "PipelineResult", pick):
     return cand, sec, chain, tech_hit
 
 
+def _swing_summary(r: PipelineResult, state: str) -> str:
+    """Read only the recorded permissions. A score alone is never an instruction."""
+    raw = r.raw
+    market = raw.get("swing_market") or {}
+    budget = raw.get("entry_budget") or {}
+    score = _number(market.get("eligible_score"))
+    weight = _display(market.get("observed_weight"), ".0%")
+    cap = _display(budget.get("gross_cap"), ".1%")
+    used = _display(budget.get("existing_gross_reserved"), ".1%")
+    title = "纸面计划须在下一交易日开盘复核" if r.picks else "本轮无新增纸面计划"
+    parts = [f"<section class='card swing-summary'><div class='research-heading'><b>{title}</b>"
+             f"<span class='research-snapshot'>规则版本 2026.12.12</span></div>",
+             "<div class='grid g3'>",
+             f"<div>风险分档值 <strong>{_display(score, '.2f', missing='待核')}</strong>"
+             f"<div class='sub'>可用权重 {weight} · 观察分 {_display(_get(r.mrs, 'mrs_star'), '.2f')}</div></div>",
+             f"<div>批准总仓上限 <strong>{cap}</strong><div class='sub'>既有占用与预留 {used}</div></div>",
+             f"<div>获选主线 <strong>{_esc('、'.join(s.etf for s in r.sectors if s.in_main_pool) or '暂无')}</strong>"
+             "<div class='sub'>次主线仅供观察</div></div></div>"]
+    blocks = []
+    if _execution_blocked(raw):
+        blocks.append(_accounting_note(raw))
+    if state == "WAIT_EVIDENCE":
+        blocks.append("必需研究证据尚有缺口，逐证券状态与来源见个股深度报告")
+    if state == "AVOID" or r.action == "AVOID":
+        blocks.append(r.market_view or "风险限制暂停新增")
+    if score is None:
+        blocks.append(REASONS["market_data_unknown"])
+    elif score < config.LIGHT_PROBE["mrs_lo"]:
+        blocks.append("风险分档禁止新开仓" if score < config.MRS_GATE_BLOCK else REASONS["market_watch_only"])
+    if not any(s.in_main_pool for s in r.sectors):
+        blocks.append("本轮没有获选主线")
+    counts = (raw.get("rejections") or {}).get("overlapping_reason_counts") or {}
+    blocks.extend(f"{REASONS.get(key, key)}（{count} 只）"
+                  for key, count in sorted(counts.items(), key=lambda pair: -pair[1]) if count)
+    if not r.picks and r.market_view and r.market_view not in blocks:
+        blocks.append(r.market_view)
+    if blocks:
+        parts.append("<div class='sub'><b>本轮阻断原因</b>（不同原因可重叠）<br>"
+                     + " · ".join(_esc(text) for text in blocks) + "</div>")
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _swing_card(r: PipelineResult, pick) -> str:
+    detail = (r.raw.get("pick_rationale") or {}).get(pick.ticker) or {}
+    setup = detail.get("entry_setup") or {}
+    if setup.get("policy") != SWING_POLICY:
+        return "<div class='alert'>交易卡缺少同版本的形态依据，无法核实入场区间。</div>"
+    breadth = setup.get("breadth_evidence") or {}
+    labels = {"before_open": "盘前", "after_close": "盘后", "unknown": "时点未知"}
+    groups = [_chain_zh(key.removeprefix("tech:")) if not key.startswith("sector:")
+              else _etf_zh(key.removeprefix("sector:")) for key in setup.get("risk_groups") or []]
+    timing = labels.get(setup.get("earnings_timing"), "时点未知")
+    card = [f"<article class='card swing-ticket'><div class='research-heading'>"
+            f"<b>纸面交易卡 · {_esc(stock_label(pick.ticker))}</b>"
+            f"<span class='research-snapshot'>{_esc(detail.get('mode') or '仓位待核')}</span></div>",
+            f"<p>{_esc(SWING_SETUPS.get(pick.entry_template, '形态待核'))} · "
+            f"锚点 {_esc(setup.get('anchor_date') or '待核')} · 确认 {_esc(setup.get('confirmation_date') or '待核')}</p>",
+            f"<p>原始分 {_display(detail.get('tss_raw'))} · 修正分 {_display(pick.tss_final)} · "
+            f"主线 {_esc(pick.sector)} · 主题广度 {_display(setup.get('sector_breadth'), '.1f', '%')} · "
+            f"剔除本股后 {_display(breadth.get('without_candidate'), '.1f', '%')}</p>",
+            f"<pre class='card-block'>{_esc(pick.card or '未附原始交易卡，价格与时点待核。')}</pre>",
+            f"<p>参考仓位 {_display(pick.position_pct, '.2%')} · "
+            f"每股净风险 {_display(setup.get('risk_per_share'), '.4f', ' 美元')} · "
+            f"关联主题 {_esc('、'.join(groups) or '待核')}</p>",
+            f"<p class='sub'>纽约时间下一财报 {_esc(setup.get('earnings_date') or '待核')}（{timing}）"
+            f" · 事件核验至 {_esc(setup.get('event_clear_to') or '待核')} · "
+            f"阻力形成日 {_esc(setup.get('resistance_date') or '待核')}</p>",
+            "<p class='sub'>仅在首个开盘窗口复核。展示精度不改变冻结上限。若同时触及有效止损与盈利保护，"
+            "日线情景先记止损。跳空、滑点与佣金可能使实际亏损超过计划风险。</p></article>"]
+    return "".join(card)
+
+
 def _decision_card(r: "PipelineResult", pick) -> str:
     """基金经理视角决策卡：放行的是谁、为什么、怎么判出来的、怎么进怎么出。"""
+    if swing_enabled(r.raw):
+        return _swing_card(r, pick)
     cand, sec, chain, tech_hit = _pick_context(r, pick)
     mrs = r.mrs
     currency = _esc(_market_currency(r.raw))
@@ -807,10 +920,7 @@ def _decision_card(r: "PipelineResult", pick) -> str:
 
 
 # ---------------------------------------------------------------- 小虎模拟盘
-_GITHUB_URL = "https://cnb.cool/workloom-ai/workroom-tiger"
-# 公开验证首个统计显著性检查点（机制见 docs/PUBLIC_VERIFICATION.md）：
-# 以累计真实样本重跑 WFA，用 DSR 判定策略有效性，结论照实公开
-_DSR_CHECKPOINT = "2026-10-30"
+_SYSTEM_HOME = "https://tigerpnl.com/"
 
 
 def _equity_svg(curve: list[dict], initial: float | None, width: int = 720,
@@ -989,61 +1099,6 @@ def _pulse_svg(width: int = 216, height: int = 76) -> str:
             f"stroke-width='1.6' stroke-opacity='0.9'/>"
             f"<circle cx='{lx:.1f}' cy='{ly:.1f}' r='13.5' fill='none' stroke='#ffd700' "
             f"stroke-width='1' stroke-opacity='0.4'/></svg>")
-
-
-def _resonance_svg() -> str:
-    """理念页·四层共振倒金字塔（黑金面板：深黑底 + 四层金色阶梯，逐层收窄聚焦）。"""
-    layers = [("市场环境 · 交易许可", "开不开车：定总仓位上限", "#ffe27a", 130, 1070),
-              ("板块主线 · 资金方向", "走哪条路：主线池 1–2 条", "#ffd700", 240, 960),
-              ("产业链周期 · 利润传导", "哪段效率最高：热区加成", "#e6b400", 350, 850),
-              ("个股结构 · 建仓质量", "值不值做：R 反推股数", "#c28e00", 460, 740)]
-    rows = []
-    for i, (name, desc, col, x0, x1) in enumerate(layers):
-        y = 26 + i * 62
-        inset = 40
-        nx0, nx1 = x0 + inset, x1 - inset
-        rows.append(f"<polygon points='{x0},{y} {x1},{y} {nx1},{y + 52} {nx0},{y + 52}' "
-                    f"fill='{col}'/>"
-                    f"<text x='600' y='{y + 24}' text-anchor='middle' fill='#241a02' "
-                    f"font-size='17' font-weight='800'>{name}</text>"
-                    f"<text x='600' y='{y + 43}' text-anchor='middle' fill='#4a3603' "
-                    f"font-size='12.5' font-weight='600'>{desc}</text>")
-        if i < 3:
-            rows.append(f"<polygon points='586,{y + 54} 614,{y + 54} 600,{y + 66}' "
-                        f"fill='#ffd700'/>")
-    return ("<svg viewBox='0 0 1200 292' width='100%' aria-hidden='true'>"
-            "<rect x='1' y='1' width='1198' height='290' rx='14' fill='#0e0e11' "
-            "stroke='#d4af37' stroke-opacity='0.55'/>"
-            + "".join(rows) + "</svg>")
-
-
-def _pipeline_svg() -> str:
-    """理念页·六层决策流水线（黑金面板：金色节点 + 虚线金链）。"""
-    steps = [("股票池扫描", "本轮池 → 候选"), ("市场许可", "仓位上限"),
-             ("主线识别", "1–2 条主线"), ("产业链", "热区/衰退"),
-             ("建仓质量", "模板+锚点"), ("风控闸门", "五态行动")]
-    parts = []
-    for i, (name, sub) in enumerate(steps):
-        x = 96 + i * 202
-        parts.append(f"<circle cx='{x}' cy='40' r='30' fill='#ffd700' fill-opacity='0.16'/>"
-                     f"<circle cx='{x}' cy='40' r='22' fill='#ffd700' stroke='#ffe27a' "
-                     f"stroke-width='2'/>"
-                     f"<text x='{x}' y='46' text-anchor='middle' font-size='16' "
-                     f"font-weight='800' fill='#241a02'>{i}</text>"
-                     f"<text x='{x}' y='86' text-anchor='middle' font-size='13.5' "
-                     f"font-weight='700' fill='#f5f2e4'>{name}</text>"
-                     f"<text x='{x}' y='104' text-anchor='middle' font-size='11' "
-                     f"fill='#cbb26a'>{sub}</text>")
-        if i < 5:
-            parts.append(f"<line x1='{x + 27}' y1='40' x2='{x + 175}' y2='40' "
-                         f"stroke='#d4af37' stroke-width='2.5' stroke-dasharray='2 6' "
-                         f"stroke-linecap='round'/>"
-                         f"<polygon points='{x + 167},{35} {x + 181},{40} {x + 167},{45}' "
-                         f"fill='#ffd700'/>")
-    return ("<svg viewBox='0 0 1200 118' width='100%' aria-hidden='true'>"
-            "<rect x='1' y='1' width='1198' height='116' rx='14' fill='#0e0e11' "
-            "stroke='#d4af37' stroke-opacity='0.55'/>"
-            + "".join(parts) + "</svg>")
 
 
 def _ticker_badge_svg(ticker: str, size: int = 76, market: str = "STOCK") -> str:
@@ -1277,7 +1332,7 @@ def _cycle_svg(size: int = 210) -> str:
          f"<text x='{cx}' y='{cy - 4}' text-anchor='middle' font-size='15' "
          f"font-weight='800' fill='#8a6d00'>景气循环</text>"
          f"<text x='{cx}' y='{cy + 16}' text-anchor='middle' font-size='10.5' "
-         f"fill='#5f7050'>阶段轮动 · 热区加成</text>"]
+         f"fill='#5f7050'>阶段轮动 · 风险观察</text>"]
     for name, col, ang in stages:
         a = _m.radians(ang)
         x, y = cx + R * _m.cos(a), cy + R * _m.sin(a)
@@ -1362,11 +1417,14 @@ def _funnel_svg(total: int, passed: int, selected: int, n_pick: int,
             + "".join(P) + "</svg>")
 
 
-def _sim_tab(sim: dict) -> str:
+def _sim_tab(sim: dict, *, swing: bool = False) -> str:
     st, stats = sim["state"], sim["stats"]
     initial = _number(st.get("initial_cash"))
     initial_note = f"初始资金 ${initial:,.0f}" if initial is not None else "初始资金未知"
     P: list[str] = []
+    if swing:
+        P.append("<div class='card'><b>模拟账户 · 跨版本台账</b>"
+                 "<p>这里保留同一账户各版本的资金与持仓。新版纸面净胜率单列在决策日报与策略验证页。</p></div>")
     # —— 醒目免责声明（公开传播纪律）——
     P.append(f"<div style='background:#fdeaea;border:2px solid {RED};border-radius:12px;"
              f"padding:14px 18px;margin-bottom:14px'>"
@@ -1396,7 +1454,7 @@ def _sim_tab(sim: dict) -> str:
              f"（全 AI 决策，零人工干预）</span>"
              f"<span class='tag' style='border-color:{GOLD};color:{GOLD}'>公开验证期</span></div>"
              f"<div class='sub'>{initial_note} ｜ 已记录 {stats['days']} 个净值日期 ｜ "
-             f"成交规则：信号次日开盘价（无未来函数）</div></div>"
+             f"模拟方式为下一交易时段的开盘价情景，须通过成交条件</div></div>"
              f"<div style='text-align:right'>"
              f"<div class='kpi' style='color:{ret_color}'>{ret_text}</div>"
              f"<div class='sub'>{ret_note}</div></div></div>")
@@ -1406,12 +1464,12 @@ def _sim_tab(sim: dict) -> str:
              f"<div><div class='sub'>现金 / 持仓市值</div><div class='kpi' style='font-size:20px'>"
              f"${stats['cash']:,.0f}</div><div class='sub'>${stats['invested']:,.0f}</div></div>"
              f"<div><div class='sub'>已结算交易</div><div class='kpi'>{stats['n_closed']}</div>"
-             f"<div class='sub'>胜率 {stats['win_rate']:.0%}"
+             f"<div class='sub'>账户净胜率 {_rate(stats.get('win_rate'))}"
              f"{'' if stats['n_closed'] >= 100 else '（样本积累中，不作结论）'}</div></div>"
              f"<div><div class='sub'>最大回撤</div><div class='kpi' style='color:{YELLOW}'>"
              f"{stats['max_drawdown']:.1%}</div>"
-             f"<div class='sub'>期望 {stats['expectancy_r']}R ｜ PF "
-             f"{stats['profit_factor'] if stats['profit_factor'] is not None else '∞'}</div></div>"
+             f"<div class='sub'>期望 {_display(stats.get('expectancy_r'), '+.3f', 'R')} ｜ PF "
+             f"{_display(stats.get('profit_factor'), '.2f')}</div></div>"
              "</div>" if stats["n_closed"] else
              f"<div class='grid g4' style='margin-top:12px'>"
              f"<div><div class='sub'>总净值</div><div class='kpi' id='simEquityKpi' "
@@ -1440,6 +1498,11 @@ def _sim_tab(sim: dict) -> str:
                  f"<div class='kpi' style='font-size:20px;color:{GREEN if stats.get('pnl_net', 0) >= 0 else RED}'>"
                  f"${stats.get('pnl_net', 0):+,.0f}</div></div>"
                  f"</div></div>")
+    expiry = "D5" if swing else "5–7 日"
+    expiry_note = ("成交为 D1，D3 收盘复核，未提前退出则预定 D5 收盘退出。历史持仓沿用原规则。"
+                   if swing else "时间止损按信号设定的交易日数执行；旧记录缺少设置时使用默认 7 日")
+    protection = ("净浮盈达到 2R 后，从下一交易日提高至至少净 0.5R 的保护线，不保证保本。"
+                  if swing else "浮盈达两倍风险后止损上移至成本线，不保证保本")
     # —— 计划风险边界（跳空与摩擦并不受计划止损价保证）——
     P.append(
         f"<div class='card' style='margin-top:12px'>"
@@ -1452,11 +1515,11 @@ def _sim_tab(sim: dict) -> str:
         f"<div><div class='kpi' style='font-size:20px;color:{GOLD}'>环境闸门</div>"
         f"<div class='sub'>市场环境评分跌破警戒线即禁止开新仓——空仓也是一种仓位</div></div>"
         f"<div><div class='kpi' style='font-size:20px;color:{GOLD}'>T+1</div>"
-        f"<div class='sub'>信号次日开盘价成交，无未来函数；同日重跑不重复成交</div></div>"
-        f"<div><div class='kpi' style='font-size:20px;color:{GOLD}'>5–7 日</div>"
-        f"<div class='sub'>时间止损按信号设定的交易日数执行；旧记录缺少设置时使用默认 7 日</div></div>"
+        f"<div class='sub'>下一交易日开盘复核，条件满足才记模拟成交</div></div>"
+        f"<div><div class='kpi' style='font-size:20px;color:{GOLD}'>{expiry}</div>"
+        f"<div class='sub'>{expiry_note}</div></div>"
         f"<div><div class='kpi' style='font-size:20px;color:{GOLD}'>2R</div>"
-        f"<div class='sub'>盈利保护：浮盈达两倍风险后止损上移至成本线，不保证保本</div></div>"
+        f"<div class='sub'>盈利保护：{protection}</div></div>"
         f"</div><div class='sub' style='margin-top:8px'>"
         f"跳空、滑点与佣金可能使实际亏损超过计划风险。</div></div>")
     # —— 公开验证章程（定位与宣传纪律，详见 docs/PUBLIC_VERIFICATION.md）——
@@ -1470,8 +1533,7 @@ def _sim_tab(sim: dict) -> str:
         f"<li><b>不吹胜率</b>：累计成交未满 100 笔前，页面出现的胜率与期望值仅为过程快照，"
         f"不构成有效性结论——样本量不够时，沉默比宣传更专业。</li>"
         f"<li><b>可审计</b>：每日决策附完整业务依据与失效条件，行情来源血缘逐轮披露。</li>"
-        f"<li><b>用统计说话</b>：{_DSR_CHECKPOINT} 前后以累计真实样本重跑滚动前推（WFA）检验，"
-        f"用 Deflated Sharpe Ratio 判定策略有效性是否统计显著，结论照实公开。</li>"
+        f"<li>判断改进须用同一时段、相同成本的独立对照组，单一账户净值无法证明胜率提高。</li>"
         f"<li><b>边界</b>：虚拟资金，不构成投资建议；据此操作，风险自负。</li>"
         f"</ul></div>")
     # —— 今日操作 ——
@@ -1489,9 +1551,9 @@ def _sim_tab(sim: dict) -> str:
                  "<th>止损</th><th>初始计划风险</th><th>入场日</th><th>产业链</th></tr>")
         for p in st["positions"]:
             P.append(f"<tr><td><b>{_esc(stock_label(p['ticker']))}</b></td><td>{p['shares']}</td>"
-                     f"<td>{p['entry_price']:.2f}</td><td style='color:{RED}'>{p['stop']:.2f}</td>"
-                     f"<td>${p['risk_usd']:,.0f}</td><td>{p['entry_date']}</td>"
-                     f"<td>{p.get('chain') or '-'}</td></tr>")
+                     f"<td>{p['entry_price']:.4f}</td><td style='color:{RED}'>{p['stop']:.4f}</td>"
+                     f"<td>${p['risk_usd']:,.2f}</td><td>{_esc(p['entry_date'])}</td>"
+                     f"<td>{_esc(_chain_zh(p.get('chain')))}</td></tr>")
         P.append("</table>")
     else:
         P.append("<div class='sub' style='margin-top:4px'>当前无持仓"
@@ -1510,25 +1572,15 @@ def _sim_tab(sim: dict) -> str:
                  "<th>天数</th><th>出场原因</th></tr>")
         for c in reversed(st["closed"][-50:]):
             col = GREEN if c["pnl_usd"] > 0 else RED
-            gross_r = c.get("gross_r")
-            friction = c.get("friction_cost")
+            gross_r = _display(c.get("gross_r"), "+.3f", "R")
+            friction = _display(c.get("friction_cost"), ",.2f", " 美元")
             P.append(f"<tr><td><b>{_esc(stock_label(c['ticker']))}</b></td>"
-                     f"<td>{c['entry_date'][5:]} @{c['entry']:.2f}</td>"
-                     f"<td>{c['exit_date'][5:]} @{c['exit']:.2f}</td>"
+                     f"<td>{_esc(c['entry_date'])} @{c['entry']:.4f}</td>"
+                     f"<td>{_esc(c['exit_date'])} @{c['exit']:.4f}</td>"
                      f"<td>{c['shares']}</td>"
-                     f"<td style='color:{col}'>${c['pnl_usd']:+,.0f}</td>"
-                     f"<td>{gross_r if gross_r is not None else '—'}R</td>"
-                     f"<td class='sub'>${friction:,.0f}</td>"
-                     f"<td>{c['r_multiple']}R</td><td>{c['days']}</td>"
-                     f"<td class='sub'>{_esc(c['reason'])}</td></tr>"
-                     if friction is not None else
-                     f"<tr><td><b>{_esc(stock_label(c['ticker']))}</b></td>"
-                     f"<td>{c['entry_date'][5:]} @{c['entry']:.2f}</td>"
-                     f"<td>{c['exit_date'][5:]} @{c['exit']:.2f}</td>"
-                     f"<td>{c['shares']}</td>"
-                     f"<td style='color:{col}'>${c['pnl_usd']:+,.0f}</td>"
-                     f"<td>—</td><td class='sub'>—</td>"
-                     f"<td>{c['r_multiple']}R</td><td>{c['days']}</td>"
+                     f"<td style='color:{col}'>${c['pnl_usd']:+,.2f}</td>"
+                     f"<td>{gross_r}</td><td class='sub'>{friction}</td>"
+                     f"<td>{c['r_multiple']:+.3f}R</td><td>{c['days']}</td>"
                      f"<td class='sub'>{_esc(c['reason'])}</td></tr>")
         P.append("</table>")
     else:
@@ -1541,8 +1593,7 @@ def _sim_tab(sim: dict) -> str:
     P.append(f"<div class='card' style='margin-top:12px;text-align:center'>"
              f"<b>老虎全球资产管理（Tiger Global Asset Management）</b>"
              f"<div class='sub' style='margin-top:4px'>系统主页："
-             f"<a href='{_GITHUB_URL}' style='color:{BLUE}'>{_GITHUB_URL}</a><br>"
-             f"适时将会开源，敬请关注 ｜ 商业化合作敬请期待</div></div>")
+             f"<a href='{_SYSTEM_HOME}' style='color:{BLUE}'>{_SYSTEM_HOME}</a></div></div>")
     return "".join(P)
 
 
@@ -1604,7 +1655,7 @@ def _stock_deep_annex(r: "PipelineResult", pick) -> str:
                  f"<td class='sub'>{'当前最强主线之一' if sec.in_main_pool else ('次主线（热区链支撑）' if sec.in_sub_pool else '普通板块')}</td></tr>"
                  f"<tr><td>近 20 日相对大盘</td><td><b>{sec.r20:+.1f}%</b></td>"
                  f"<td class='sub'>正数为跑赢本市场基准</td></tr>"
-                 f"<tr><td>成分股趋势健康度</td><td><b>{sec.breadth:.0f}%</b></td>"
+                 f"<tr><td>成分股趋势健康度</td><td><b>{_display(sec.breadth, '.0f', '%', missing='广度待核')}</b></td>"
                  f"<td class='sub'>板块内处于中期上升趋势的个股占比（健康线 60%）</td></tr>"
                  + (f"<tr><td>主要驱动</td><td><b>{_FACTOR_ZH.get(driver[0], driver[0])}</b></td>"
                     f"<td class='sub'>板块动能的第一来源</td></tr>" if driver else "")
@@ -1630,6 +1681,9 @@ def _stock_tab(r: "PipelineResult") -> str:
     research_status = report_research_status(r.raw or {}, r.action)
     if research_status is not None:
         return _research_security_cards(research_status)
+    if swing_enabled(r.raw):
+        return ("".join(_swing_card(r, p) for p in r.picks)
+                or "<p class='card'>本期没有新增纸面交易卡。逐股检查结果见本期选股与买入意见。</p>")
     P: list[str] = []
     currency = _esc(_market_currency(r.raw))
     P.append(f"<div class='card' style='border-color:{BLUE}66;margin-bottom:12px'>"
@@ -1721,13 +1775,12 @@ def _hold_days(e: dict) -> int | None:
         return None
 
 
-def _agg_rs(rs: list[float]) -> dict:
-    """一组 R 的四项读数。"""
-    if not rs:
-        return {"n": 0, "win_rate": 0.0, "avg": 0.0, "total": 0.0}
-    return {"n": len(rs),
-            "win_rate": sum(1 for x in rs if x > 0) / len(rs),
-            "avg": sum(rs) / len(rs), "total": sum(rs)}
+def _agg_rs(rows: list[dict]) -> dict:
+    """Classify on realized net dollars, independently of rounded risk multiples."""
+    total = math.fsum(e["r"] for e in rows)
+    return {"n": len(rows),
+            "win_rate": sum(net_outcome(e) > 0 for e in rows) / len(rows) if rows else None,
+            "avg": total / len(rows) if rows else None, "total": total}
 
 
 def _empty_panel_svg(text: str, sub: str = "", width: int = 1080,
@@ -1920,7 +1973,7 @@ def _month_heat_html(closed: list[dict]) -> str:
             + "".join(chips) + "</div>")
 
 
-def _slice_table(title: str, groups: list[tuple[str, list[float]]]) -> str:
+def _slice_table(title: str, groups: list[tuple[str, list[dict]]]) -> str:
     """归因切片表：维度 → 笔数/胜率/期望R/累计R（期望着色斑马条）。"""
     rows = [(label, _agg_rs(rs)) for label, rs in groups if rs]
     if not rows:
@@ -1931,7 +1984,7 @@ def _slice_table(title: str, groups: list[tuple[str, list[float]]]) -> str:
         col = GREEN if a["avg"] > 0 else RED
         w = 8 + 60 * abs(a["avg"]) / peak
         trs.append(
-            f"<tr><td>{label}</td><td>{a['n']}</td>"
+            f"<tr><td>{_esc(label)}</td><td>{a['n']}</td>"
             f"<td>{a['win_rate']:.0%}</td>"
             f"<td style='color:{col};font-weight:700'>{a['avg']:+.2f}R</td>"
             f"<td style='color:{col}'>{a['total']:+.2f}R</td>"
@@ -1942,19 +1995,27 @@ def _slice_table(title: str, groups: list[tuple[str, list[float]]]) -> str:
             f"<th>期望</th><th>累计</th><th></th></tr>{''.join(trs)}</table></div>")
 
 
+def _entry_label(record: dict) -> str:
+    labels = SWING_SETUPS if record.get("swing_policy") == SWING_POLICY else _TEMPLATE_ZH
+    name = record.get("template") or "无形态"
+    return labels.get(name, name)
+
+
 def _failure_modes_html(closed: list[dict]) -> str:
     """失败模式 TopN：亏损单的共性聚类（赛道×形态，n≥3 且期望为负）。"""
-    combos: dict[tuple[str, str], list[float]] = {}
+    combos: dict[tuple[str, str], list[dict]] = {}
     for e in closed:
         chain = _chain_zh(e["chain"]) if e.get("chain") else "未记录赛道"
-        tmpl = _TEMPLATE_ZH.get(e.get("template") or "", e.get("template") or "无形态")
-        combos.setdefault((chain, tmpl), []).append(e["r"])
+        tmpl = _entry_label(e)
+        combos.setdefault((chain, tmpl), []).append(e)
     bad = [(k, _agg_rs(v)) for k, v in combos.items()
            if len(v) >= 3 and _agg_rs(v)["avg"] < 0]
     bad.sort(key=lambda x: x[1]["total"])
+    if not closed:
+        return "<p class='sub'>暂无可归因的已平仓样本。</p>"
     if not bad:
         return ("<div class='card' style='margin-top:10px;border-color:#16a34a55'>"
-                "<b style='color:#16a34a'>✓ 未发现显著失败模式</b>"
+                "<b style='color:#16a34a'>尚无符合条件的负期望组合</b>"
                 "<div class='sub' style='margin-top:4px'>亏损单未呈现可聚类的共性"
                 "（赛道×形态 组合样本 ≥3 且期望为负才会亮红牌）。随样本积累，"
                 "此面板自动盯防策略的结构性失血点。</div></div>")
@@ -1962,7 +2023,7 @@ def _failure_modes_html(closed: list[dict]) -> str:
     for (chain, tmpl), a in bad[:3]:
         cards.append(
             f"<div class='card' style='flex:1;min-width:min(220px,100%);border-color:{RED}55'>"
-            f"<b style='color:{RED}'>✕ {chain} × {tmpl}</b>"
+            f"<b style='color:{RED}'>✕ {_esc(chain)} × {_esc(tmpl)}</b>"
             f"<div class='sub' style='margin-top:4px'>{a['n']} 笔 ｜ 胜率 "
             f"{a['win_rate']:.0%} ｜ 期望 <b style='color:{RED}'>{a['avg']:+.2f}R</b>"
             f" ｜ 累计 {a['total']:+.2f}R</div>"
@@ -2000,12 +2061,12 @@ def _lifecycle_card(e: dict) -> str:
         nodes.append(f"<div style='display:flex;align-items:center'>"
                      f"<div style='text-align:center;min-width:52px'>{dot}"
                      f"<div style='font-size:12px;font-weight:700;margin-top:2px'>{label}</div>"
-                     f"<div class='sub' style='font-size:11px'>{sub_txt}</div></div>{line}</div>")
+                     f"<div class='sub' style='font-size:11px'>{_esc(sub_txt)}</div></div>{line}</div>")
     # —— 结果与依据 ——
     if void:
         r_html = "<div class='sub' style='font-size:15px'>已作废</div>"
     elif closed:
-        col = GREEN if e.get("win") else RED
+        col = GREEN if net_outcome(e) > 0 else RED
         r_html = f"<div style='font-size:26px;font-weight:900;color:{col}'>{e['r']:+.2f}R</div>"
     elif has_entry and e.get("r_live") is not None:
         col = GREEN if e["r_live"] > 0 else RED
@@ -2016,28 +2077,40 @@ def _lifecycle_card(e: dict) -> str:
     else:
         r_html = "<div class='sub' style='font-size:15px'>待成交</div>"
     meta = [f"模式 {e.get('mode', '-')}",
-            f"形态 {_TEMPLATE_ZH.get(e.get('template') or '', e.get('template') or '无')}",
+            f"形态 {_entry_label(e)}",
             f"板块 {_etf_zh(e['sector'])}" if e.get("sector") else "",
             f"赛道 {_chain_zh(e['chain'])}" if e.get("chain") else "",
-            f"质量 {e.get('tss_final')}/10", f"当时环境 {e.get('mrs_star')}/10"]
+            f"质量 {_display(e.get('tss_final'))}/10", f"当时环境 {_display(e.get('mrs_star'))}/10"]
     meta = [m for m in meta if m]
     tail = []
     if e.get("note"):
-        tail.append(f"离场原因：<b>{_esc(e['note'])}</b>")
+        tail.append(f"{'未成交原因' if void else '离场原因'}：<b>{_esc(e['note'])}</b>")
     hd = _hold_days(e)
     if hd is not None:
-        tail.append(f"持有 {hd} 天")
+        tail.append(f"入场至退出相隔 {hd} 个自然日")
+    if e.get("swing_policy") == SWING_POLICY:
+        setup = e.get("entry_setup") or {}
+        tail.append(f"计划 D5 收盘退出 {_esc(setup.get('event_clear_to') or '待核')}")
+        if _number(e.get("risk_usd")) is not None:
+            tail.append(f"初始风险 ${e['risk_usd']:,.2f}")
+        if closed:
+            tail.append(f"净盈亏 ${e['pnl_usd']:+,.2f}")
+        review = e.get("d3_review")
+        if review:
+            support = {True: "守住关键位", False: "未守住关键位"}.get(review.get("above_key"), "待核")
+            tail.append(f"D3 净浮盈 {_display(review.get('net_r'), '+.3f', 'R')}，"
+                        f"相对板块 {_display(review.get('excess_return'), '+.2%')}，{support}")
     if e.get("entry_ref"):
         tail.append(f"入场参考 {e['entry_ref']} ｜ 止损 {e.get('stop')}")
     return (f"<div class='card' style='margin-top:10px'>"
             f"<div style='display:flex;justify-content:space-between;align-items:flex-start;"
             f"gap:10px;flex-wrap:wrap'>"
-            f"<div><b style='font-size:17px'>{ticker}</b>"
+            f"<div><b style='font-size:17px'>{_esc(ticker)}</b>"
             + (f" <span style='color:{GOLD};font-weight:600'>{_esc(nm)}</span>" if nm else "")
             + f"</div>{r_html}</div>"
             f"<div class='lifecycle-steps'>"
             f"{''.join(nodes)}</div>"
-            f"<div class='sub'>{' ｜ '.join(meta)}</div>"
+            f"<div class='sub'>{_esc(' ｜ '.join(meta))}</div>"
             + (f"<div class='sub' style='margin-top:2px'>{' ｜ '.join(tail)}</div>"
                if tail else "")
             + "</div>")
@@ -2052,14 +2125,14 @@ def _ledger_table(entries: list[dict]) -> str:
             status = f"已结算<br><span class='sub'>{e.get('exit_date', '')} @{e.get('exit')}</span>"
             r_mult = e.get("r")
             if r_mult is not None:
-                col = GREEN if e.get("win") else RED
+                col = GREEN if net_outcome(e) > 0 else RED
                 result = f"<b style='color:{col}'>{r_mult:+.2f}R</b>"
         elif e.get("status") == "void":
             status = "<span class='sub'>已作废</span>"
         elif e.get("status") == "open" and e.get("entry") is not None:
             status = (f"持仓中<br><span class='sub'>{e.get('entry_date', '')} "
                       f"@{e.get('entry')}</span>")
-        elif e.get("status") == "open":
+        elif e.get("status") in ("pending", "open"):
             status = "<span class='sub'>待成交</span>"
         else:
             status = f"<span class='sub'>状态未知（{_esc(e.get('status') or '未提供')}）</span>"
@@ -2074,45 +2147,26 @@ def _ledger_table(entries: list[dict]) -> str:
 
 
 def _verify_tab(entries: list[dict] | None, stats: dict | None,
-                bench: dict | None, sim: dict | None) -> str:
+                bench: dict | None, sim: dict | None, *, swing: bool = False) -> str:
     """页签·策略验证中心：证明（成绩单）→ 追溯（生命周期）→ 诊断（归因实验室）。"""
     P: list[str] = []
     entries = entries or []
     stats = stats or {}
-    closed = [e for e in entries if e.get("status") == "closed" and e.get("r") is not None]
+    closed = sorted((e for e in entries if e.get("status") == "closed" and e.get("r") is not None),
+                    key=lambda e: e.get("exit_date") or "")
     rs = [e["r"] for e in closed]
     n_closed = len(closed)
     open_entries = [e for e in entries if e.get("status") == "open"]
     held_n = sum(e.get("entry") is not None for e in open_entries)
-    pending_n = len(open_entries) - held_n
+    pending_n = _pending_count(entries)
 
-    # —— 门头：三章承诺（数据诚实公开亮牌）——
-    P.append(f"<div class='card' style='border-color:{BLUE}66;margin-bottom:12px'>"
-             "<div class='eyebrow-l'>EVIDENCE, NOT OPINIONS. · 拿证据，不甩观点</div>"
-             "<b>📊 策略验证中心</b><div class='sub' style='margin-top:4px'>"
-             "回溯不是记账，是持续回答三个问题：<b>① 策略有效吗？② 对在哪、错在哪？"
-             "③ 修正之后变好了吗？</b>这里的一切读数来自真实落账的台账与模拟盘，"
-             "逐笔可复核。</div>"
-             "<div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>"
-             f"<span class='tag'>次日开盘价成交 · 无未来函数</span>"
-             f"<span class='tag'>逐笔留痕 · 亏赚如实</span>"
-             f"<span class='tag' style='color:#a8842c;border-color:#d4af3766'>"
-             f"未满 100 笔不作有效性结论（{n_closed}/100）</span></div></div>")
-
-    # ==================== A. 策略成绩单（证明层）====================
+    scope = "2026.12.12 版纸面交易" if swing else "本报告信号记录"
+    P.append(f"<div class='card'><b>策略验证中心 · {scope}</b>"
+             "<p>已平仓计入结果，待成交、持仓与作废记录分列。账户净值图保留跨版本账户历史。</p>"
+             "<p class='sub'>胜负按净美元判定，平局计入分母。分组统计用于复盘，无法单独证明规则改进。</p></div>"
+             if swing else "<div class='card'><b>策略验证中心 · 本报告信号记录</b></div>")
     P.append("<h2>A · 策略成绩单</h2>")
-    # DSR 亮牌
-    if n_closed < 100:
-        dsr = (f"<span class='tag' style='color:#a8842c;border-color:#d4af3766'>"
-               f"统计显著性：样本积累中 · 首个 DSR 检查点 {_DSR_CHECKPOINT}</span>")
-    else:
-        mean = sum(rs) / n_closed
-        var = sum((x - mean) ** 2 for x in rs) / (n_closed - 1)
-        t = mean / math.sqrt(var / n_closed) if var > 0 else 0.0
-        ok = t >= 2.0
-        dsr = (f"<span class='tag' style='color:{GREEN if ok else RED};"
-               f"border-color:{GREEN if ok else RED}66'>统计显著性观察：t={t:.2f}"
-               f"（{'显著' if ok else '未达显著'}，{_DSR_CHECKPOINT} DSR 复核为准）</span>")
+    dsr = "需独立对照验证，不能由单组交易推定"
     # 最大回撤（累计 R 曲线峰谷）
     cum = peak = 0.0
     mdd = 0.0
@@ -2120,24 +2174,30 @@ def _verify_tab(entries: list[dict] | None, stats: dict | None,
         cum += x
         peak = max(peak, cum)
         mdd = min(mdd, cum - peak)
-    pf = stats.get("profit_factor", 0.0)
-    pf_txt = "∞" if pf == float("inf") else f"{pf}"
+    pf = stats.get("profit_factor")
+    pf_txt = "∞" if pf == float("inf") else _display(pf, ".2f")
+    n_closed = stats.get("closed", n_closed)
+    rate = _rate(stats.get("win_rate")) if n_closed else "暂无结果"
+    avg = _display(stats.get("expectancy_r"), "+.3f", "R") if n_closed else "—"
+    total = _display(stats.get("total_r"), "+.3f", "R") if n_closed else "—"
+    last20 = _rate((stats.get("last20") or {}).get("win_rate")) if n_closed else "暂无结果"
+    last50 = _rate((stats.get("last50") or {}).get("win_rate")) if n_closed else "暂无结果"
     note = ("<div class='sub' style='margin:-6px 0 10px'>过程快照 · 样本积累中，"
             "不作有效性结论（公开验证章程纪律）。</div>" if n_closed < 100 else "")
     P.append(f"<div class='grid g3' style='margin-bottom:4px'>"
              f"<div class='card'><div class='sub'>已结算信号</div>"
              f"<div class='kpi'>{n_closed}</div>"
              f"<div class='sub'>持仓中 {held_n} 笔，待成交 {pending_n} 笔</div></div>"
-             f"<div class='card'><div class='sub'>总胜率</div>"
-             f"<div class='kpi'>{stats.get('win_rate', 0):.1%}</div>"
-             f"<div class='sub'>近20笔 {stats.get('last20', {}).get('win_rate', 0):.0%}</div></div>"
+             f"<div class='card'><div class='sub'>{'纸面净胜率' if swing else '总胜率'}</div>"
+             f"<div class='kpi'>{rate}</div>"
+             f"<div class='sub'>近20笔 {last20} · 近50笔 {last50}</div></div>"
              f"<div class='card'><div class='sub'>平均期望</div>"
-             f"<div class='kpi'>{stats.get('expectancy_r', 0)}R</div>"
-             f"<div class='sub'>累计 {stats.get('total_r', 0)}R</div></div>"
+             f"<div class='kpi'>{avg}</div>"
+             f"<div class='sub'>累计 {total}</div></div>"
              f"<div class='card'><div class='sub'>盈亏比</div>"
              f"<div class='kpi'>{pf_txt}</div><div class='sub'>总盈利 ÷ 总亏损</div></div>"
              f"<div class='card'><div class='sub'>最大回撤</div>"
-             f"<div class='kpi' style='color:{RED}'>{mdd:.2f}R</div>"
+             f"<div class='kpi' style='color:{RED}'>{_display(mdd if rs else None, '.2f', 'R')}</div>"
              f"<div class='sub'>累计R曲线峰谷</div></div>"
              f"<div class='card'><div class='sub'>统计显著性</div>"
              f"<div style='margin-top:8px'>{dsr}</div></div></div>{note}")
@@ -2164,7 +2224,7 @@ def _verify_tab(entries: list[dict] | None, stats: dict | None,
     # ==================== C. 盈亏归因实验室（诊断层）====================
     P.append("<h2>C · 盈亏归因实验室</h2>")
     P.append("<div class='sub' style='margin-bottom:6px'>把已结算信号按不同维度切片，"
-             "找到策略的能力圈与百慕大；红牌为自动聚类出的失败模式。</div>")
+             "样本少时仅作诊断，不据此调整交易纪律。</div>")
     P.append(_failure_modes_html(closed))
 
     def _mrs_band(v) -> str:
@@ -2180,13 +2240,12 @@ def _verify_tab(entries: list[dict] | None, stats: dict | None,
 
     # 逐维度分组
     def _group(keyfn):
-        g: dict[str, list[float]] = {}
+        g: dict[str, list[dict]] = {}
         for e in closed:
-            g.setdefault(keyfn(e), []).append(e["r"])
+            g.setdefault(keyfn(e), []).append(e)
         return sorted(g.items())
 
-    P.append(_slice_table("切片 · 入场形态", _group(
-        lambda e: _TEMPLATE_ZH.get(e.get("template") or "", e.get("template") or "无"))))
+    P.append(_slice_table("切片 · 入场形态", _group(_entry_label)))
     P.append(_slice_table("切片 · 产业链赛道", _group(
         lambda e: _chain_zh(e["chain"]) if e.get("chain") else "未记录（旧台账）")))
     P.append(_slice_table("切片 · 板块", _group(
@@ -2209,153 +2268,60 @@ def _verify_tab(entries: list[dict] | None, stats: dict | None,
 
 # ---------------------------------------------------------------- 交易理念
 def _philosophy_tab(raw: dict | None = None, *, asset_dir: str | os.PathLike | None = None) -> str:
-    """页签·核心交易理念：按《AI短线美股交易（1-15天波段版）白皮书》整理。"""
+    """Explain the current paper policy without re-labelling historical runs."""
     raw = raw or {}
     market = _esc(_market_name(raw))
-    P: list[str] = []
-    P.append(f"<div class='card' style='border-color:{GOLD}66;margin-bottom:12px;text-align:center'>"
-             "<div class='eyebrow-l'>DISCIPLINE IS THE EDGE. · 纪律就是优势</div>"
-             f"<div style='font-size:17px'><b>汇聚顶级基金经理思想 × AI 能力的{market}交易系统</b></div>"
-             f"<div class='sub' style='margin-top:6px'>投资标的：<b style='color:{FG}'>{market}</b>"
-             f"（{_esc(_universe_note(raw))}）<br>"
-             "四层共振 × 数据工程 × 自我迭代的全链路交易系统 ｜ 波段周期 1–15 天<br>"
-             f"<b style='color:{GOLD}'>No prediction. Process, discipline, audit.</b>"
-             "——Edge 不是预测，是流程。</div></div>")
+    applicability = ("Tiger 美股公开情报研究 v2 采用 2026.12.12 版美股短线纸面规则。A 股、港股与其他研究流程沿用各自规则。" if swing_enabled(raw) else
+                     "以下为现行美股纸面方法简介。本报告未标注采用此版，历史信号沿用各自批准时的规则。")
+    P = [f"<div class='card'><div class='eyebrow-l'>方法来源 · 2026.12.12</div>"
+         f"<b>《TigerBot 美股短线交易白皮书》</b><p>{applicability}</p>"
+         f"<p class='sub'>本报告投资标的：<b>{market}</b> · {_esc(_universe_note(raw))}</p></div>",
+         "<h2>什么时候有资格进入交易名单</h2><div class='grid g2'>"]
 
-    def _idea(no: str, title: str, body: str) -> str:
-        return (f"<div class='card' style='margin-top:10px'><b>{no} {title}</b>"
-                f"<div class='sub' style='margin-top:6px;line-height:1.9'>{body}</div></div>")
+    def idea(title: str, body: str) -> str:
+        return (f"<article class='card'><b>{title}</b>"
+                f"<p class='sub' style='margin:6px 0 0'>{body}</p></article>")
 
-    # —— 每天只回答三个问题 ——
-    P.append("<h2>每天只回答三个问题</h2>")
-    P.append("<div class='grid g3'>"
-             f"<div class='card'><b style='color:{GOLD}'>① 今天适不适合冒险？</b>"
-             "<div class='sub' style='margin-top:6px'>若市场处于「惩罚持仓」状态——利率施压、广度"
-             "塌陷、情绪脆弱——再强的选股也会被一波带走。所以第一件事不是选股，而是定今天的"
-             "<b>风险预算</b>：市场环境体检（五维投票）直接映射为总仓位上限与开仓许可，"
-             "不达标宁可不做。</div></div>"
-             f"<div class='card'><b style='color:{GOLD}'>② 钱在炒哪个方向？</b>"
-             "<div class='sub' style='margin-top:6px'>散户最经典的死法：「在弱板块里挑到最强的"
-             "那只」。板块是发动机，个股只是车——系统强制聚焦 1–2 条资金主线，并确认所属"
-             "产业链处于景气热区，只在资金推进的方向里做事。</div></div>"
-             f"<div class='card'><b style='color:{GOLD}'>③ 错了怎么走、对了怎么赚？</b>"
-             "<div class='sub' style='margin-top:6px'>真正的交易水平不是「多相信它会涨」，而是"
-             "下单前写清两句话：<b>我错了在哪里认错</b>（止损锚点）、<b>我对了怎么把利润拿走</b>"
-             "（推进与保护）。只在结构清晰、亏损可控、盈亏比划算的位置出手。</div></div></div>")
-    P.append(f"<div class='card' style='margin-top:10px;text-align:center'>"
-             "<b>先拿交易许可，再选主线赛道，确认产业链景气，最后才谈买点刀口。</b>"
-             "<div class='sub' style='margin-top:4px'>不天天交易——只在胜率与赔率同时出现时出手。"
-             "这是一套响应系统，不是预测系统。</div></div>")
-
-    # —— 四层共振（驾车比喻 + 倒金字塔图示）——
-    P.append("<h2>四层共振决策（用驾车理解）</h2>")
-    P.append(f"<div class='card' style='padding:14px 10px 4px'>{_resonance_svg()}</div>")
-    P.append("<div class='card'><table>"
-             "<tr><th>层</th><th>驾车比喻</th><th>回答的问题</th></tr>"
-             "<tr><td><b>市场环境</b></td><td>天气与限速</td><td>决定你今天开不开车——"
-             "定总仓位上限与新开仓许可</td></tr>"
-             "<tr><td><b>板块主线</b></td><td>导航里的主干道</td><td>决定你走哪条路——"
-             "主线池最多 1–2 条，拒绝分散</td></tr>"
-             "<tr><td><b>产业链周期</b></td><td>这条路的服务区分布</td><td>决定你在哪一段效率最高——"
-             "利润正从上中下游哪个环节传导</td></tr>"
-             "<tr><td><b>个股结构</b></td><td>具体路口的并线与刹车</td><td>决定是否安全且快——"
-             "这笔交易值不值做</td></tr></table></div>")
-
-    # —— 六层决策栈（流水线图示 + 表）——
-    P.append("<h2>六层决策栈：每层只回答一个问题</h2>")
-    P.append(f"<div class='card' style='padding:16px 8px 6px'>{_pipeline_svg()}</div>")
-    P.append("<div class='card'><table>"
-             "<tr><th>层</th><th>回答的问题</th><th>输出</th></tr>"
-             "<tr><td>股票池扫描</td><td>本轮扫描池中，谁值得精评？</td>"
-             "<td>候选数量按本轮配置与数据可用性确定，另含主线定向补扫</td></tr>"
-             "<tr><td>市场许可</td><td>今天最多能押多少？</td>"
-             "<td>总仓位上限 + 新开仓许可（五维投票，意见打架自动打折）</td></tr>"
-             "<tr><td>主线识别</td><td>钱在哪 1–2 条主线？</td>"
-             "<td>主线池 + 观察池（资金动量权重最高——新闻可以热闹，资金不一定买单）</td></tr>"
-             "<tr><td>产业链周期</td><td>主线的链处于周期哪个阶段？</td>"
-             "<td>热区加成 / 衰退回避（复苏/扩张/过热/衰退 + 上中下游轮动）</td></tr>"
-             "<tr><td>建仓质量</td><td>这笔交易值不值？</td>"
-             "<td>精评分数 + 三种入场模板（回踩确认/收缩启动/趋势回撤）+ 止损锚点</td></tr>"
-             "<tr><td>风控闸门</td><td>放行谁、放多少？</td>"
-             "<td>五态行动（BUY/LIGHT/HOLD/WAIT/AVOID）+ 股数 + 交易卡片</td></tr></table>"
-             "<div class='sub' style='margin-top:8px'>同构于机构三段式流程：放风控额度 → 定主线配置 "
-             "→ 做交易执行；前后各补一段散户缺失的环节——前面的股票池扫描与情报处理"
-             "（解决「看都没看到」），后面的落账结算与统计迭代（解决「做完就忘」）。</div></div>")
-
-    # —— 刻意不赚的钱 ——
-    P.append("<h2>这套系统刻意不赚的钱</h2>")
-    P.append("<div class='grid g3'>"
-             f"<div class='card'><b style='color:{RED}'>✕ 不赌财报</b>"
-             "<div class='sub' style='margin-top:6px'>财报最大的不确定性是跳空：止损设得再漂亮，"
-             "跳空也会直接越过止损价成交。事件前只做一件事——降不可控敞口；事件后等情绪释放"
-             "再按结构跟随。</div></div>"
-             f"<div class='card'><b style='color:{RED}'>✕ 不在市场不允许时硬做</b>"
-             "<div class='sub' style='margin-top:6px'>负向共振时个股再强也可能被系统性抛售砸穿。"
-             "系统宁可空仓，也不在这种日子里证明自己——波段最大的亏损来自「市场不允许时还硬做」。"
-             "</div></div>"
-             f"<div class='card'><b style='color:{RED}'>✕ 不用缺失或陈旧数据假装完整分析</b>"
-             "<div class='sub' style='margin-top:6px'>本市场硬依赖行情不满足可用性或时效要求时，"
-             "系统中止并说明原因；允许缺失的维度按其契约处理，并在报告中披露。"
-             "</div></div></div>")
-
-    # —— 风控 ——
-    P.append("<h2>风控：用 R 记录计划风险</h2>")
-    P.append(_idea("①", "仓位由止损距离反推，不是凭感觉",
-                   "顺序与直觉相反：<b>先定「错了在哪里走」，再定「计划风险预算」，最后才算「买多少股」</b>。"
-                   "止损越远就必须买得越少；想买得多，就必须找到更清晰、更近的结构位。"
-                   "建仓时受单票仓位上限约束；跳空、滑点与佣金可能使实际亏损超过计划风险。"))
-    P.append(_idea("②", "三类制度化离场，没有情绪余地",
-                   "<b>结构止损</b>：跌破事先定义的结构位即走——亏 3% 不等于错，破关键位才等于错；"
-                   "<b>时间止损</b>：入场 5–7 个交易日不推进或跑输主线，减仓或换股——资金效率是硬指标；"
-                   "<b>盈利保护</b>：浮盈达两倍风险后上移止损，目标是减少利润回吐，不保证保本。"))
-    P.append(_idea("③", "分批建仓与加仓铁律",
-                   "首仓 40% / 二仓 40% / 三仓 20%（仅在环境与主线不降级时）。"
-                   "<b>加仓的唯一合法理由是你变得更对</b>——趋势确认、结构推进；"
-                   "摊平亏损单是波段最常见的爆仓路径，系统不允许。"))
-
-    # —— AI 的真实角色 ——
-    P.append("<h2>AI 的真实角色：语义归 LLM，数值归规则，闸门必须确定</h2>")
-    P.append("<div class='card'><table>"
-             "<tr><th>环节类型</th><th>驱动</th><th>理由</th></tr>"
-             "<tr><td>实体消歧、情感、叙事兑现、链风险推断</td><td>LLM</td>"
-             "<td>语义推理，规则做不了也不许做</td></tr>"
-             "<tr><td>市场环境五维映射、板块资金动量、个股结构与动能、产业链周期</td>"
-             "<td>规则</td><td>输入是数值、按映射表输出，零歧义、可回测——LLM 化反而引入不可回测性</td></tr>"
-             "<tr><td>闸门、R 仓位反推、五态行动</td><td>规则</td>"
-             "<td>风控必须确定性：同输入同输出，可回测可复现</td></tr>"
-             "<tr><td>搜索调度、去重与格式校验</td><td>规则</td><td>确定性操作的保留区</td></tr></table>"
-             "<div class='sub' style='margin-top:8px'>AI 不负责预测涨跌——它负责把该做的流程每天稳定"
-             "做完：数据拉齐、信息结构化、规则落地、输出可执行的闸门权限与仓位上限。多 Agent 的意义"
-             "是分工 + 交叉验证，消灭单点偏见与情绪化决策。每笔交易都能回答三句话：为什么买、错了在"
-             "哪里走、对了怎么赚到。</div></div>")
-
-    # —— 工程与诚实底座 ——
-    P.append("<h2>工程与诚实底座（为什么敢公开直播）</h2>")
-    P.append(_idea("①", "数据来源留痕 + 零基线纪律",
-                   "行情按本轮配置与来源可用性选择通道，具体使用来源与覆盖情况逐轮披露；"
-                   "允许降级不代表数据必然完整，每轮重新获取决策输入——"
-                   "决策只能由「本轮真实数据 + 固定规则」产生，任何上轮残留进入决策都是污染。"))
-    P.append(_idea("②", "工程红线：流程的机器级保险",
-                   f"{len(STEP_REGISTRY)} 个注册环节每次运行逐一点名，缺一个即判系统性事故；"
-                   "LLM 环节只有两个出口——"
-                   "真实产出或透传兜底加留痕，<b>代码里不存在「LLM 失败改用规则冒充」的分支</b>；"
-                   "系统的成熟标志不是永远有答案，而是永远说得清哪部分有答案、哪部分没有。"))
-    P.append(_idea("③", "在统计面前保持诚实：落账结算 + WFA·DSR 迭代",
-                   "没有结算的信号是口水，没有统计的胜率是感觉——每日信号自动落账，次日按与回测完全"
-                   "相同的规则真实结算（策略验证中心）；滚动前推调参必须通过 DSR 多重检验校正，"
-                   "不显著就保持理论默认参数：折内夏普 3.92 的「最优参数」折外期望转负，"
-                   "系统正确地拒绝了它——这是量化系统最稀缺的美德。"))
-    P.append(_idea("④", "双账公开验证：信号日记 + 小虎纯AI模拟盘",
-                   "「策略验证中心」记录每一天的推荐信号及其结算结果（信号口径胜率）；"
-                   "「小虎纯AI模拟盘」以台账记录的初始虚拟资金按 T+1 开盘价规则模拟交易"
-                   "（账户口径净值），两者互为镜像、交叉验证。亏损交易日同样公示——"
-                   "公开、可回溯，是我们对自身方法论的信心。"))
-
-    # —— 结束语 ——
-    P.append(f"<div class='card' style='margin-top:14px;text-align:center;border-color:{GOLD}55'>"
-             "把每一次亏损都变成<b>流程可修复的事件</b>，而不是情绪可解释的故事；"
-             "把每一次迭代都交给<b>统计检验</b>，而不是交给盘感。<br>"
-             f"<b style='color:{GOLD};font-size:15px'>Discipline is the edge.</b></div>")
+    P.append(idea("市场许可",
+        "先检查风险冲击与资料完整性。风险分档使用扣除缺失权重后的分数。"
+        "低于 4 停止新增，4 至不足 5.5 只观察，5.5 至不足 6 只允许轻仓。上游更严的限制继续生效。"))
+    P.append(idea("主线与风险",
+        "至少 5 只有效主题成员，覆盖至少 60% 登记证券，核实站上 50 日线的比例。"
+        "只在获选主线内评估。次主线仅供观察，产业链热度不能替代主线资格或抵消严重风险。"))
+    P.append(idea("个股与证据",
+        "原始分和修正分分别达标。公司原文、时点、反证与持有期财报都要核验。"
+        "模型只能在风控批准范围内终审。未来五日将跨财报或信息不足时不新增。"))
+    P.append(idea("组合限制",
+        "从账户扣除既有持仓、待执行计划和各关联主题占用。按含费成本与止损风险反推股数，"
+        "计划只允许一次入场。风险额度不足一股就放弃，不追加仓位。"))
+    P.append("</div><h2>三种形态怎样确认</h2><div class='grid g3'>")
+    for key, text in (
+        ("A", "冻结突破前 20 日高点。先有独立的缩量回踩且守住原位，随后第一次收盘超过昨日高点才确认。"),
+        ("B", "截至昨天核实振幅和成交量收缩。今天须放量突破此前 20 日高点，收盘位于当日振幅上方 30%。"),
+        ("C", "昨日收盘在上升支撑线或以下。今天低点不再下移，收盘站上所选均线、20 日线和昨日高点。"),
+    ):
+        P.append(idea(f"{key} · {SWING_SETUPS[key]}", text))
+    P.append("</div><h2>从纸面计划到退出</h2><div class='grid g2'>")
+    P.append(idea("下一交易日的唯一开盘窗口",
+        "开盘原价必须高于关键位和止损，且不高于批准上限。按全精度复核双边费用、股数、最近已确认阻力与净空间。"
+        "净空间不足 1R、没有可信阻力或计划过期，均不成交。"))
+    P.append(idea("先执行已生效的止损",
+        "同一日线同时触及止损和净盈利 2R，先计止损。未触发止损而达到净 2R，"
+        "从下一交易时段起将保护线提高至至少净 0.5R。跳空、滑点与佣金可能使实际亏损超过计划风险，不保证保本。"))
+    P.append(idea("D1 成交 · D3 复核 · D5 退出",
+        "从首次纸面成交开始计交易日。D3 收盘检查净浮盈、相对板块表现和原支撑。"
+        "未提前退出则预定 D5 收盘退出。停牌或缺价保留待核。提前退出试验与延长至 D15 仅作独立研究。"))
+    P.append(idea("净胜率如何计算",
+        "同一版本的已核验纸面平仓中，净美元盈亏严格大于零才算赢，平局保留在分母里。"
+        "零样本显示暂无结果。观察、未成交、历史假设和真实账户分开统计。单看胜率不能认定策略改进。"))
+    P.append("</div><h2>如何复核当天的研究</h2>")
+    P.append(idea("记录与边界",
+        f"基础流程含 {len(STEP_REGISTRY)} 个注册环节。每轮的实际范围与状态见执行自检。"
+        "严格研究要求模型完成语义清洗、科技链舆情、风险、板块叙事与最终复核。"
+        "必需证据不完整时保持待核，报告生成不代表账户已经提交。"))
+    P.append(idea("验证条件",
+        "同期资料与成本下分别记账，检验净胜率差、平均净 R、尾部损失、最大回撤、资金占用和机会覆盖。"
+        "没有可比的成熟样本时保留未验证结论。纸面系统不提交真实订单。"))
 
     # 只有实际输出目录内的可用 PDF 才能承诺相对路径下载。默认字符串渲染
     # （含严格工作流）没有附件授权，不从 cwd/仓库报告目录猜测或补拷贝。
@@ -2374,10 +2340,8 @@ def _philosophy_tab(raw: dict | None = None, *, asset_dir: str | os.PathLike | N
                 f"box-shadow:0 2px 14px #ccff0080'>⬇ 下载完整白皮书（PDF · {len(pdf):,} 字节）</a>")
     # —— 白皮书完整版及附件状态 ——
     P.append(f"<div class='card' style='margin-top:16px;border-color:#a8d400;text-align:center'>"
-             "<div style='font-size:15px'><b>📕 《AI短线美股交易（1–15天波段版）白皮书》</b></div>"
-             "<div class='sub' style='margin:6px 0 10px'>完整版 PDF · 16 章 + 4 附录：四层共振全章详解、"
-             f"五环架构（白皮书原始口径 17 环节，现行内核 {len(STEP_REGISTRY)} 环节）、"
-             "阈值与权限总表、交易卡片模板、每日看板读法</div>"
+             "<div style='font-size:15px'><b>《TigerBot 美股短线交易白皮书》 · 2026.12.12 版</b></div>"
+             "<div class='sub' style='margin:6px 0 10px'>选股、纸面执行与验证规范</div>"
              f"{download}"
              "<div class='sub' style='margin-top:8px'>本白皮书为交易系统的方法论与工程说明，"
              "不构成任何证券买卖建议。</div></div>")
@@ -2454,6 +2418,11 @@ pre.card-block {{ background:#e6eecd; border:1px solid {BORDER}; border-radius:1
 .subbtn:hover {{ border-color:{GOLD}88; color:{FG}; }}
 .subbtn.active {{ background:#ccff0030; color:#4d7c0f; border-color:#a8d400;
   font-weight:700; }}
+.swing-summary,.swing-ticket {{ margin:14px 0; border-left:4px solid #6f920c; }}
+.swing-summary .grid {{ margin:16px 0; }}
+.swing-summary strong {{ display:block; font-size:21px; color:#395600; }}
+.swing-summary .research-heading,.swing-ticket .research-heading {{ font-size:17px; }}
+.swing-ticket pre.card-block {{ font:inherit; line-height:1.9; overflow-wrap:anywhere; }}
 .research-overview,.research-security-panel {{ margin:16px 0; min-width:0; }}
 .research-heading,.research-card-heading {{ display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }}
 .research-heading h2 {{ margin:0; }}
@@ -2547,7 +2516,10 @@ pre.card-block {{ background:#e6eecd; border:1px solid {BORDER}; border-radius:1
   .g4,.g3,.g2 {{ grid-template-columns:minmax(0,1fr); }}
   .card {{ padding:14px 16px; }}
   .hero-inner {{ padding:36px 20px 32px; }}
-  .hero h1 {{ font-size:28px; }}
+  .hero h1 {{ font-size:clamp(20px,6.1vw,28px); }}
+  .hero h1 .sub {{ display:block; font-weight:500; }}
+  .hero .tabbtn:not(.active) {{ background:#101216dc; color:#fdfaf0; }}
+  .hero .tabbtn:not(.active):hover {{ color:#ffd700; }}
   .tabbtn {{ padding:10px 18px; }}
   .table-scroll table {{ min-width:480px; }}
   .lifecycle-steps {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px 8px; }}
@@ -2628,6 +2600,9 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     must save this HTML there and preserve the declared PDF when distributing it.
     """
     raw = r.raw or {}
+    swing = swing_enabled(raw)
+    templates = SWING_SETUPS if swing else _TEMPLATE_ZH
+    journal_entries, journal_stats = _journal_view(journal_entries, journal_stats, swing=swing)
     research_status = report_research_status(raw, r.action)
     accounting_blocked = _execution_blocked(raw)
     accounting_note = _esc(_accounting_note(raw))
@@ -2636,11 +2611,14 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     display_action = ("WAIT_EVIDENCE" if research_status is not None
                       and research_status["axes"]["decision"]["state"] == "WAIT_EVIDENCE" else r.action)
     color, action_zh = _action_style(display_action)
+    if swing and display_action == "BUY":
+        action_zh = "新增纸面计划"
+    version = "v2 · 2026.12.12" if swing else "v3.1"
     mrs = r.mrs
     P: list[str] = []
     P.append(f"<html><head><meta charset='utf-8'><meta name='viewport' "
              f"content='width=device-width,initial-scale=1'><title>"
-             f"老虎全球资产管理 TGAM · {r.trade_date}</title><style>{_CSS}</style></head>")
+             f"老虎全球资产管理 TGAM · {_esc(r.trade_date)}</title><style>{_CSS}</style></head>")
     if HERO_ART_B64:
         # —— 一整张无缝大背景：猛虎图自页头贯穿向下，渐变融入嫩芽白正文（移动端加高取图）——
         P.append(f"<style>"
@@ -2664,9 +2642,12 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         P.append("<div class='hero-veil'></div>")
     P.append("<div class='hero-inner'>")
     P.append("<div class='eyebrow'>TIGER GLOBAL ASSET MANAGEMENT · EVIDENCE, NOT OPINIONS.</div>")
-    P.append(f"<h1>老虎全球资产管理 TGAM <span class='sub'>v3.1 · {r.trade_date}</span></h1>")
-    P.append("<div class='bigline'>别人预测市场，我们执行纪律。</div>")
-    P.append("<div class='sub' style='margin:2px 0'>AI 基金经理统筹的全自动化交易系统（美股 · A股 · 港股）"
+    P.append(f"<h1>老虎全球资产管理 TGAM <span class='sub'>{version} · 报告日 {_esc(r.trade_date)}</span></h1>")
+    headline = "美股短线纸面研究" if swing else "别人预测市场，我们执行纪律。"
+    subtitle = ("D1 模拟成交 · D3 收盘复核 · D5 预定退出" if swing else
+                "AI 基金经理统筹的全自动化交易系统（美股 · A股 · 港股）")
+    P.append(f"<div class='bigline'>{headline}</div>")
+    P.append(f"<div class='sub' style='margin:2px 0'>{subtitle}"
              f" ｜ 本报告市场：<b style='color:#ffd700'>{market}</b></div>")
     # —— 战绩条：亮剑三数（今日状态 / 小虎净值 / 逐笔留痕）——
     sim_stats = (sim or {}).get("stats") or {}
@@ -2684,10 +2665,11 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     else:
         chips.append(f"<div class='hchip'><div class='sub'>逐笔留痕</div>"
                      f"<div class='v'>{n_closed} 笔已结算"
-                     + (f" · 胜率 {win_r:.0%}" if n_closed and win_r is not None else "")
+                     + (f" · 胜率 {win_r:.0%}" if not swing and n_closed and win_r is not None else "")
                      + "</div></div>")
-    chips.append("<div class='hchip'><div class='sub'>首个 DSR 检查点</div>"
-                 f"<div class='v' style='font-size:15px'>{_DSR_CHECKPOINT}</div></div>")
+    if swing and not accounting_blocked:
+        chips.append("<div class='hchip'><div class='sub'>本版纸面净胜率</div>"
+                     f"<div class='v'>{_rate(win_r) if n_closed else '暂无结果'}</div></div>")
     P.append(f"<div class='hero-chips'>{''.join(chips)}</div>")
 
     # ---- 一级页签导航（决策日报 / 小虎纯AI模拟盘 / 核心交易理念）----
@@ -2703,7 +2685,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     for e in reversed((journal_entries or [])[-16:] if not accounting_blocked else []):
         tk = e.get("ticker", "")
         if e.get("status") == "closed" and e.get("r") is not None:
-            col = "#16a34a" if e.get("win") else "#f87171"
+            col = "#16a34a" if net_outcome(e) > 0 else "#f87171"
             tape_items.append(f"<span>{e.get('exit_date', '')} <b>{_esc(stock_label(tk))}</b> "
                               f"<b style='color:{col}'>{e['r']:+.2f}R</b>"
                               f" · {_esc(e.get('note') or '已结算')}</span>")
@@ -2715,6 +2697,8 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     P.append(f"<div class='tape-wrap'><div class='tape'>{tape_html}{tape_html}</div></div>")
     P.append("</div></div>")  # /hero-inner /hero
     P.append("<div id='tab-daily'>")
+    if swing:
+        P.append(_swing_summary(r, display_action))
     opinions = selection_opinions(r, research_status, model_instructions(raw))
     P.append("<section id='selection-opinions' aria-labelledby='selection-heading'>"
              "<h2 id='selection-heading'>本期选股与买入意见</h2>"
@@ -2726,6 +2710,11 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         P.append(f"<article class='card'><h3>{_esc(stock_label(row['symbol']))}</h3>"
                  f"<p><b>为什么入选</b>　{_esc(row['selection'])}</p>"
                  f"<p><b>系统意见 · {opinion}</b>　{_esc(row['reason'])}</p>")
+        if swing:
+            earnings = (raw.get("swing_earnings") or {}).get(row["symbol"]) or {}
+            if earnings.get("date"):
+                P.append(f"<p class='sub'>财报日历最早日期 {_esc(earnings['date'])}（纽约时间，"
+                         "日期可能修订）</p>")
         tracking = raw.get("recommendations", {})
         series = tracking.get("current", {}).get(row["symbol"])
         if series:
@@ -2766,7 +2755,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
             for cells in rows:
                 P.append("<tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in cells) + "</tr>")
             P.append("</tbody></table></details>")
-    P.append(f"</div><div style='flex:0 0 auto;opacity:0.95'>{_pulse_svg()}</div>")
+    P.append("</div>" if swing else f"</div><div style='flex:0 0 auto;opacity:0.95'>{_pulse_svg()}</div>")
     # —— 数据源公示：配置主源 + 本轮实际拉取血缘，真实可审计 ——
     prov_zh = _PROVIDER_ZH.get(r.provider, _esc(r.provider))
     lineage0 = raw.get("source_lineage", [])
@@ -2827,7 +2816,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                  "<button class='subbtn' onclick='showDaily(\"stock\")'>查看全部证券与来源 →</button></div>")
     elif instructions is not None:
         P.append(_model_instruction_cards(instructions))
-    else:
+    elif not swing:
         # —— 今日作战三句话：天气 / 方向 / 刀口（大白话翻译层）——
         cap = (mrs.position_cap if mrs and isinstance(mrs.position_cap, (tuple, list))
                else (0.0, mrs.position_cap if mrs else 0.0))
@@ -2866,7 +2855,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                  f"<div class='sub' style='margin-top:2px'>{d_line}</div></div>"
                  f"<div style='flex:1;min-width:min(220px,100%)'><b>③ 刀口</b>"
                  f"<div class='sub' style='margin-top:2px'>{k_line}</div></div></div></div>")
-    if r.picks and research_status is None:
+    if r.picks and not swing and research_status is None:
         bull = THEME_ART_B64.get("tech", "")
         bull_img = (f"<img src='data:image/jpeg;base64,{bull}' width='96' height='96' "
                     f"alt='电路金牛插图' style='border-radius:14px;border:1.5px solid "
@@ -2880,11 +2869,12 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
             P.append(_decision_card(r, p))
         # —— 战绩引流：今日决策 → 策略验证中心 ——
         n_cl = (journal_stats or {}).get("closed", 0)
-        tot_r = (journal_stats or {}).get("total_r", 0)
+        tot_r = _number((journal_stats or {}).get("total_r"))
         P.append(f"<div class='card' style='margin-top:12px;text-align:center;border-color:#d4af3766'>"
                  f"<div class='eyebrow-l'>TRACK RECORD · 战绩直播</div>"
                  f"<div style='font-size:15px'>至今已结算 <b>{n_cl}</b> 笔，累计 "
-                 f"<b style='color:{GREEN if tot_r >= 0 else RED}'>{tot_r:+.2f}R</b>"
+                 f"<b style='color:{MUTED if tot_r is None else GREEN if tot_r >= 0 else RED}'>"
+                 f"{_display(tot_r, '+.2f', 'R')}</b>"
                  f"——每一笔都公开留痕，亏赚如实。</div>"
                  f"<button class='subbtn' style='margin-top:8px' "
                  f"onclick='showDaily(\"history\")'>查看完整验证 →</button></div>")
@@ -2895,7 +2885,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         P.append(f"<div class='card'><b>今日无新放行标的</b><div class='sub' style='margin-top:6px'>"
                  f"{_esc(r.market_view)}；{ledger_note}</div></div>")
         # —— 开门条件（业务化，告诉投资者"等什么"）——
-        if instructions is None and mrs:
+        if not swing and instructions is None and mrs:
             weak = []
             dims = mrs.dimensions
             for key, cond_zh in (
@@ -2917,7 +2907,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                     P.append(f"<div class='sub'>· {_esc(w_)}</div>")
                 P.append("</div>")
         # —— 预备观察名单（环境开门后的第一梯队）——
-        if instructions is None and r.watchlist:
+        if not swing and instructions is None and r.watchlist:
             watch_note = ("个股质量与原币价位仅供研究；币种执行边界解除前不生成交易指令。"
                           if accounting_blocked else
                           "个股质量已评估完毕，等待市场环境开门——开门后按此优先级复核入场：")
@@ -2942,7 +2932,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         harmony = _harmony(mrs)
         P.append(f"<div class='card'>{_radar_svg(mrs.dimensions)}"
                  f"<div class='sub'>综合 {mrs.mrs_star}/10（{mrs.regime}）｜ {harmony}"
-                 f" ｜ 建议总仓位 {cap[0]:.0%}–{cap[1]:.0%}</div></div>")
+                 f" ｜ 市场总仓参考 {cap[0]:.0%}–{cap[1]:.0%}</div></div>")
         P.append("<div class='card'><table>"
                  "<tr><th>体检维度</th><th>状态</th><th>解读</th></tr>")
         for name, d in mrs.dimensions.items():
@@ -2960,9 +2950,20 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         c = GOLD if s.in_main_pool else (BLUE if s.in_sub_pool else "#84cc1688")
         badge = " 🔥主线" if s.in_main_pool else (" 次主线" if s.in_sub_pool else "")
         P.append(_bar_row(f"{_ETF_ZH.get(s.etf, s.etf)}{badge}", s.shs, 10.0, c,
-                          extra=f"｜{s.breadth:.0f}% 成分股趋势向上"))
-    P.append("<div class='sub' style='margin-top:8px'>读法：金色=当前最强主线，蓝色=次主线"
-             "（热区链支撑），绿色=普通板块；括号内为本市场板块标识，可对照行情软件。</div></div>")
+                          extra="｜" + _display(s.breadth, ".1f", "% 站上 50 日线", missing="广度待核")))
+    if swing:
+        P.append("<p class='sub'>广度来自本轮登记的主题成员。覆盖不足时不列为主线，次主线仅作观察。</p>"
+                 "<table><tr><th>主题</th><th>登记</th><th>可用</th><th>站上 50 日线</th>"
+                 "<th>覆盖核验</th><th>剔除领涨股后</th><th>近三日变化</th></tr>")
+        for etf, row in (raw.get("swing_breadth") or {}).items():
+            valid = row.get("reliable") is True
+            P.append(f"<tr><td>{_esc(_etf_zh(etf))}</td><td>{_display(row.get('registered'))}</td>"
+                     f"<td>{_display(row.get('available'))}</td><td>{_display(row.get('above'))}</td>"
+                     f"<td>{'通过' if valid else '不足'}</td>"
+                     f"<td>{_display(row.get('without_leader') if valid else None, '.1f', '%')}</td>"
+                     f"<td>{_display(row.get('change_3d_pp') if valid else None, '+.1f', ' 个百分点')}</td></tr>")
+        P.append("</table>")
+    P.append("<div class='sub' style='margin-top:8px'>金色为获选主线，蓝色为次主线，绿色为其他板块。</div></div>")
 
     # ---- 产业链景气周期 ----
     if r.chains:
@@ -2972,7 +2973,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                  f"<div style='flex:0 0 auto'>{_cycle_svg()}</div>"
                  f"<div class='sub' style='flex:1;min-width:min(240px,100%)'>产业链利润在"
                  f"<b>复苏 → 扩张 → 过热 → 衰退</b>四个阶段间循环轮动："
-                 f"复苏与扩张期给持仓加成，过热期警惕补涨尾声，衰退期坚决回避——"
+                 f"产业链信号供分析受益环节及共同风险，不能单独作为买入许可。"
                  f"下表为{len(r.chains)}条产业链当前所处的阶段与领涨环节。</div></div>"
                  "<table>"
                  "<tr><th>产业链</th><th>景气</th><th>阶段</th><th>领涨环节</th>"
@@ -2998,7 +2999,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                      f"<b>一句话结论：</b>六条科技赛道中，"
                      f"<b style='color:{GOLD}'>{_chain_zh(lead['chain_id'])}</b>"
                      f"当前景气居首（{_prosperity_label(lead['prosperity'])}），"
-                     "该方向的个股在综合质量评分中获得额外支撑。</div>"
+                     "景气排名不代表已通过风险检查。</div>"
                      f"{lead_art}</div>")
         P.append("<div class='grid g2'>")
         for s in ranked:
@@ -3024,7 +3025,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
                 P.append(f"<div class='sub'>· {_esc(_evidence_zh(e))}</div>")
             if s.get("degraded_components"):
                 P.append("<div class='sub' style='margin-top:4px'>本轮 AI 语义辅助分析不可用，"
-                         "该赛道按量价数据中性评估（已在系统自检留痕）。</div>")
+                         "缺少风险证据时不能推定安全。</div>")
             P.append("</div>")
         P.append("</div>")
         alerts = [a for s in tech for a in s.get("alerts", [])]
@@ -3107,19 +3108,19 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         P.append(f"<tr><td><b>{c.ticker}</b>{nm_html}</td><td>{c.price:.2f}</td>"
                  f"<td>{c.tss_final}</td>"
                  f"<td>{c.s_structure}</td><td>{c.s_momentum}</td><td>{s_opt}</td>"
-                 f"<td>{_TEMPLATE_ZH.get(c.entry_template, c.entry_template or '-')}</td>"
+                 f"<td>{_esc(templates.get(c.entry_template, c.entry_template or '-'))}</td>"
                  f"<td>{c.key_level:.2f}</td>"
                  f"<td>{_chain_zh(c.chain_id)}</td></tr>")
     P.append("</table>"
              "<div class='sub' style='margin-top:8px'>读法：综合质量满分 10 分；"
-             "「入场形态」为系统识别的价格结构类型；「关键位」为计划入场参考价。"
-             "清单含未放行标的——通过三道关的才会出现在今日决策中。</div></div>")
+             "「入场形态」为系统识别的价格结构类型。关键位用于核验形态。"
+             "清单也含未放行标的，最终许可看对应的纸面计划。</div></div>")
 
     # ---- 交易计划 ----
     P.append("<h2>七、交易计划与风控纪律</h2>")
     if r.picks:
         for p in r.picks:
-            P.append(f"<pre class='card-block'>{_esc(p.card)}</pre>")
+            P.append(_swing_card(r, p) if swing else f"<pre class='card-block'>{_esc(p.card)}</pre>")
     else:
         trade_note = (accounting_note if accounting_blocked else
                       "今日无新放行标的；既有持仓继续按出场规则管理。")
@@ -3150,15 +3151,18 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
         P.append("</table></details></div>")
 
     # ---- 胜率追踪 ----
-    P.append("<h2>九、胜率追踪（信号日记）</h2><div class='card'>")
+    scope = "本版已平仓纸面交易" if swing else "信号日记"
+    P.append(f"<h2>九、胜率追踪（{scope}）</h2><div class='card'>")
     if accounting_blocked:
         P.append(f"<div class='sub'>{accounting_note} 本轮未更新或发布账本统计。</div>")
     elif journal_stats and journal_stats.get("closed", 0) > 0:
+        if swing:
+            P.append("<p>按净美元盈亏判定，平局计入分母。观察、作废、未平仓和旧版本均不计入。</p>")
         P.append("<div class='grid g4'>"
                  f"<div><div class='sub'>已结算</div><div class='kpi'>{journal_stats['closed']}</div></div>"
-                 f"<div><div class='sub'>总胜率</div><div class='kpi'>{journal_stats['win_rate']:.1%}</div></div>"
-                 f"<div><div class='sub'>期望</div><div class='kpi'>{journal_stats['expectancy_r']}R</div></div>"
-                 f"<div><div class='sub'>累计</div><div class='kpi'>{journal_stats['total_r']}R</div></div>"
+                 f"<div><div class='sub'>{'纸面净胜率' if swing else '总胜率'}</div><div class='kpi'>{_rate(journal_stats.get('win_rate'))}</div></div>"
+                 f"<div><div class='sub'>期望</div><div class='kpi'>{_display(journal_stats.get('expectancy_r'), '+.3f', 'R')}</div></div>"
+                 f"<div><div class='sub'>累计</div><div class='kpi'>{_display(journal_stats.get('total_r'), '+.3f', 'R')}</div></div>"
                  "</div>")
         if journal_entries:
             svg = _r_curve_svg(journal_entries)
@@ -3167,7 +3171,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     else:
         open_entries = [e for e in (journal_entries or []) if e.get("status") == "open"]
         held_n = sum(e.get("entry") is not None for e in open_entries)
-        pending_n = len(open_entries) - held_n
+        pending_n = _pending_count(journal_entries or [])
         P.append(f"<div class='sub'>尚无已结算信号（持仓中 {held_n} 笔，待成交 {pending_n} 笔）——"
                  "账本逐日积累，每笔放行信号按出场规则自动结算。</div>")
     P.append("</div>")
@@ -3199,7 +3203,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     if accounting_blocked:
         P.append(f"<div class='card sub'>{accounting_note} 本轮未更新或发布策略验证统计。</div>")
     else:
-        P.append(_verify_tab(journal_entries, journal_stats, bench, sim))
+        P.append(_verify_tab(journal_entries, journal_stats, bench, sim, swing=swing))
     P.append("</div>")
 
     # ---- 首页底部：系统拓扑图（镇场子——数据到决策全链路一图收束）----
@@ -3215,7 +3219,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     if accounting_blocked:
         P.append(f"<div class='card sub'>{accounting_note} 既有模拟盘台账原样保留。</div>")
     elif sim:
-        P.append(_sim_tab(sim))
+        P.append(_sim_tab(sim, swing=swing))
     else:
         P.append("<div class='card sub'>未提供模拟盘台账，初始资金、持仓与成交状态未知。</div>")
     P.append("</div>")  # /tab-sim
@@ -3225,7 +3229,7 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     P.append(_philosophy_tab(raw, asset_dir=asset_dir))
     P.append("</div>")
 
-    P.append(f"<div class='footer'>老虎全球资产管理（Tiger Global Asset Management）v3.1 · 生成于 {_esc(r.trade_date)}"
+    P.append(f"<div class='footer'>老虎全球资产管理（Tiger Global Asset Management）{version} · 报告日 {_esc(r.trade_date)}"
              f" · 汇聚顶级基金经理思想 × AI 能力的{market}交易系统</div>")
     P.append("</div>")
     P.append(f"<script>{_TAB_JS}</script>")
@@ -3291,8 +3295,8 @@ def main() -> None:
     if os.path.exists(jpath):
         from .journal import Journal
         j = Journal(jpath)
-        stats = j.stats()
-        entries = json.load(open(jpath, encoding="utf-8"))
+        stats = j.stats(paper_only=swing_enabled(result.raw))
+        entries = j.records
 
     out = args.out or os.path.join(
         os.path.dirname(args.result_json),

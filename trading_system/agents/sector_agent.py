@@ -15,7 +15,7 @@ import math
 
 import pandas as pd
 
-from .. import config
+from .. import config, short_swing
 from ..data_models import SectorScore
 from ..indicators import (
     aggregate, breadth_above_sma, last, percentile_rank, pct_change_n,
@@ -60,7 +60,12 @@ class SectorAgent(BaseAgent):
         # 视同通过——"广度≥60%"硬条件形同虚设。白皮书口径：无广度证据不得进
         # 主线池，降入次主线（观察/轻仓）并在证据中披露。
         from ..activity import assign_pools, enabled
-        assign_pools(results, active=enabled(context))
+        if short_swing.enabled(context):
+            score = context.get("swing_market", {}).get("eligible_score")
+            short_swing.select_sectors(results, score if short_swing.finite(score) else 0,
+                                       context.get("swing_breadth", {}))
+        else:
+            assign_pools(results, active=enabled(context))
 
         context["sectors"] = results
         context["sector_map"] = {s.etf: s for s in results}
@@ -100,13 +105,25 @@ class SectorAgent(BaseAgent):
                 for t in CHAINS[cid][link]["tickers"]:
                     if t in universe_closes:
                         member_closes[t] = universe_closes[t]
-        if member_closes:
+        if short_swing.enabled(context):
+            coverage = short_swing.sector_coverage(etf, universe_closes, spy_close)
+            context.setdefault("swing_breadth", {})[etf] = coverage
+            breadth = coverage["breadth"] if coverage["reliable"] else None
+            breadth_note = (f"主题成分50日线上方 {coverage['above']}/{coverage['available']}，"
+                            f"登记 {coverage['registered']}，成分版本 {coverage['members_sha256'][:12]}，"
+                            f"基准 {coverage['benchmark']}")
+            if coverage["reliable"]:
+                breadth_note += (f"，广度 {breadth:.1f}%，3日变化 {coverage['change_3d_pp']:+.1f} 个百分点，"
+                                 f"剔除领涨股 {coverage['leader']} 后 {coverage['without_leader']:.1f}%")
+            else:
+                breadth_note += "，覆盖不足，不作为主线证据"
+        elif member_closes:
             breadth = breadth_above_sma(member_closes, 50)
             breadth_note = f"内部广度{breadth:.0f}%"
         else:
             breadth = breadth_above_sma(universe_closes, 50)
             breadth_note = f"广度{breadth:.0f}%（全池代理，无板块成分映射）"
-        c_flow = score_from_quantile(breadth / 100) if not math.isnan(breadth) else None
+        c_flow = score_from_quantile(breadth / 100) if breadth is not None and math.isfinite(breadth) else None
 
         s_flow = aggregate({"A": a_flow, "B": b_flow, "C": c_flow},
                            {"A": 0.45, "B": 0.25, "C": 0.30})

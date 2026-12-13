@@ -15,7 +15,7 @@ import math
 
 import pandas as pd
 
-from .. import config
+from .. import config, short_swing
 from ..data_models import DimensionScore, MRSResult
 from ..indicators import (
     aggregate, breadth_above_sma, last, pct_change_n,
@@ -83,6 +83,24 @@ class MRSAgent(BaseAgent):
             f"Δ={delta} → k={k} → MRS*={mrs_star}",
             f"regime={regime}，仓位上限 {cap[0]:.0%}-{cap[1]:.0%}，允许新开仓={allow}",
         ]
+        if short_swing.enabled(context):
+            core = ("tech", "macro", "sent", "flow")
+            sufficient = (all(short_swing.finite(scores[k]) for k in core)
+                          and len(spy) >= 260 and tnx is not None and len(tnx.dropna()) >= 200
+                          and vix is not None and len(vix.dropna()) >= 30
+                          and "breadth_200" not in dims["flow"].missing)
+            weight = sum(config.MRS_WEIGHTS[k] for k, score in scores.items() if score is not None)
+            # Keep the observed normalized score visible, but do not promote
+            # the approval tier with unobserved weight.
+            limit = min(mrs_star, round(mrs_star * weight, 2)) if sufficient else None
+            context["swing_market"] = {"eligible_score": limit, "observed_weight": weight}
+            if limit is not None:
+                allow = allow and limit >= config.MRS_GATE_BLOCK
+                cap = (min(cap[0], self._position_cap(limit)[0]),
+                       min(cap[1], round(self._position_cap(limit)[1] * liq_discount, 3)))
+            evidence[-1] = (f"观察档位 {regime}，总仓参考 {cap[0]:.0%}-{cap[1]:.0%}，"
+                            f"触发禁止新开仓={not allow}")
+            evidence.append(f"短线许可可用权重 {weight:.0%}，风险档位参考分 {limit if sufficient else '待核'}")
         if shock:
             evidence.append(f"⚠ Kill Switch 触发：{shock_reason} → 停止新开仓"
                             "（白皮书§10.4：动作不是建议，是制度）")

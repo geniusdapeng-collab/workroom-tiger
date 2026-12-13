@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import fields
-from datetime import date
+from datetime import date, datetime
 import math
 from pathlib import Path
 import re
@@ -487,6 +487,21 @@ def verify_intelligence_scoring(run, stages, admission):
             "event_calendar": calendar, "paper_execution_budgeted": True,
             "portfolio_state": copy.deepcopy(preflight["sim"]), "capture_scan_decisions": True,
             "narrative_llm": narrative, "tech_bonus_map": signals_to_bonus_map(signals), "tech_signal_map": signal_map}
+        swing = "swing_policy" in output("intelligence.frontier")
+        if (run / "source-manifest.json").exists():
+            frozen = read_json(run, "source-manifest.json")["files"]
+            authoritative = bool(snapshot("paper.step", "input")["references"])
+            if swing != (authoritative and any(
+                    ref["path"] == "trading_system/swing_workflow.py" for ref in frozen)):
+                _fail("intelligence.frontier")
+        equity = request["account"]
+        if swing:
+            from . import swing_workflow
+            admitted = datetime.fromisoformat(clock["admitted_at_utc"])
+            context["tech_signals"] = [signal.to_dict() for signal in signals]
+            swing_workflow.prepare_budget(context, admitted)
+            equity = context["swing_equity"]
+            _same(output("intelligence.frontier")["swing_policy"], context["swing_policy"], "intelligence.frontier")
         stage = "layer1.mrs"
         tape = trace(stage)
         provider = _Provider(provider_name, tape)
@@ -540,15 +555,21 @@ def verify_intelligence_scoring(run, stages, admission):
         provider.trace = tape
         _same(snapshot(stage, "input"), {"watchlist": watchlist, "mrs": mrs, "sectors": sectors, "chains": chains,
             "market_grad": spec.graduation(), "market": spec.to_dict(), "trade_date": day.isoformat(),
-            "account_usd": request["account"], "max_picks": request["picks"], "calendar": calendar.to_dict(),
+            "account_usd": equity, "max_picks": request["picks"], "calendar": calendar.to_dict(),
             "tech_signal_map": signal_map}, stage)
-        picks = RiskManagerAgent(provider, account_usd=request["account"], max_picks=request["picks"]).execute(context)
+        if swing:
+            swing_workflow.check_calendar(context, admitted, tape.take)
+            _same(snapshot("decision.debate", "input")["account_usd"], equity, "decision.debate")
+        picks = RiskManagerAgent(provider, account_usd=equity, max_picks=request["picks"]).execute(context)
         tape.finish()
         _same(output(stage), {key: context.get(key) for key in ("picks", "pick_rationale", "action", "market_view",
               "notes", "currency_policy", "compliance", "rejections", "entry_budget")}, stage)
         result = output("report.emit")
         if result.get("__type__") != "dataclass":
             _fail("report.emit")
+        if swing:
+            for field, expected in swing_workflow.disclosure(context).items():
+                _same(result["fields"]["raw"][field], expected, "report.emit")
         _same(result["fields"]["watchlist"], context["watchlist"], "report.emit")
         _same(result["fields"]["raw"]["intelligence"]["exclusions"], exclusions, "report.emit")
         return {"contract": CONTRACT, "stages": list(STAGES), "market_basis": "verified_raw_provider_observations",

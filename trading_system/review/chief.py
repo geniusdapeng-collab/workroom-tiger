@@ -493,8 +493,11 @@ class ReviewChief:
             for r_ in weekly_out["reasons"]:
                 lines.append(f"  - {r_}")
             st = weekly_out["stats"]
-            lines.append(f"- 累计 {st['closed']} 笔：胜率 {st['win_rate']:.1%}，"
-                         f"期望 {st['expectancy_r']}R，总 {st['total_r']}R")
+            if st["closed"]:
+                lines.append(f"- 累计 {st['closed']} 笔，净胜率 {st['win_rate']:.1%}，"
+                             f"期望 {st['expectancy_r']:.3f}R，合计 {st['total_r']:.3f}R")
+            else:
+                lines.append("- 暂无已结算交易，净胜率与期望均待观察。")
             l20, l50 = st["last20"], st["last50"]
             if l20["n"]:
                 lines.append(f"- 近20笔 胜率 {l20['win_rate']:.1%}（均 {l20['avg_r']}R）"

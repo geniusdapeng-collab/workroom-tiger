@@ -27,6 +27,7 @@ from pathlib import Path
 from . import config
 from .currency import require_usd_records
 from .ledger_io import write_json_atomic
+from .stats import net_outcome
 
 _WILSON_Z = 1.96     # 95% 置信区间
 
@@ -98,7 +99,9 @@ class CalibrationLayer:
                 "date": rec.get("date"), "ticker": rec.get("ticker"),
                 "tss_final": rec.get("tss_final"),
                 "mrs_star": rec.get("mrs_star"),
-                "r": rec.get("r"), "win": bool(rec.get("r", 0) > 0),
+                "r": rec.get("r"), "win": bool(net_outcome(rec) > 0),
+                **({"entry_date": rec["entry_date"], "swing_policy": rec["swing_policy"]}
+                   if rec.get("swing_policy") else {}),
                 **({"signal_id": rec["signal_id"], "accounting_basis": "paper_execution",
                     "closing_event_id": rec["paper_event_ids"]["closed"]} if paper_only else {}),
             })
@@ -171,12 +174,22 @@ class CalibrationLayer:
             "bucket": b["bucket"], "n": b["n"],
             "win_rate": b["win_rate"], "avg_r": b["avg_r"],
         } for b in bucket_stats]
-        rates = [b["win_rate"] for b in bucket_stats
-                 if b["n"] > 0 and b["win_rate"] is not None]
-        monotonic = bool(rates) and all(b >= a - 1e-9 for a, b in zip(rates, rates[1:]))
+        paper = any(s.get("accounting_basis") == "paper_execution" for s in samples)
+        if paper:
+            for bucket in bucket_stats:
+                bucket["entry_days"] = len({
+                    row.get("entry_date") or row["date"] for row in samples
+                    if row.get("tss_final") is not None
+                    and bucket["lo"] <= row["tss_final"] < bucket["hi"]})
+        rates = [b["wins"] / b["n"] for b in bucket_stats
+                 if b["n"] and (not paper or b["entry_days"] >= 2)]
+        monotonic = (all(b >= a - 1e-9 for a, b in zip(rates, rates[1:]))
+                     if len(rates) >= 2 else None)
+        finding = ("可比较分组不足，无法判断" if monotonic is None else
+                   "成立" if monotonic else "不成立（需复盘）")
         return {
             "status": "calibrated", "n": n, "min_samples": self.min_samples,
             "disclosure": f"校准样本 {n} 条（≥{self.min_samples}），输出校准曲线点；"
-                          f"分数-结果单调性：{'成立' if monotonic else '不成立（需复盘）'}",
+                          f"分数-结果单调性：{finding}",
             "buckets": bucket_stats, "curve": curve, "monotonic": monotonic,
         }

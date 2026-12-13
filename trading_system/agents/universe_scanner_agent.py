@@ -20,7 +20,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from .. import config
+from .. import config, short_swing
 from ..chains import chain_of
 from ..data_models import StockCandidate
 from ..indicators import atr, last, percentile_rank, rs_line, sma
@@ -28,7 +28,7 @@ from .base import BaseAgent
 from .tss_agent import TSSAgent
 
 
-def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, capture_decisions=False):
+def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, capture_decisions=False, swing=False):
     """Pure market-only filtering/ranking shared by research frontier and final scan.
 
     No sectors, SHS, TSS entry setup or semantic evidence is read here.
@@ -53,6 +53,12 @@ def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, 
             if audit is not None:
                 audit[ticker] = {"hard_filter": "no_data" if df is None else "short_history"}
             continue
+        if swing and not short_swing.valid_history(df, session=spy_close.index[-1].date()):
+            rejected["history"] += 1
+            if audit is not None:
+                audit[ticker] = {"hard_filter": ("short_history" if len(df) < config.SCAN_MIN_HISTORY_DAYS
+                                                  else "incomplete_history")}
+            continue
         close = df["Close"]
         price = last(close)
         if price < min_price:
@@ -68,7 +74,7 @@ def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, 
             continue
         a14 = last(atr(df, 14))
         atr_pct = a14 / price if price > 0 else 9.9
-        if atr_pct > config.SCAN_MAX_ATR_PCT:
+        if atr_pct > config.SCAN_MAX_ATR_PCT or (swing and not 0 < atr_pct <= config.SCAN_MAX_ATR_PCT):
             rejected["atr"] += 1
             if audit is not None:
                 audit[ticker] = {"hard_filter": "atr"}
@@ -123,9 +129,10 @@ class UniverseScannerAgent(BaseAgent):
 
     def execute(self, context: dict) -> list[StockCandidate]:
         stock_data = context["market_data"]["stock_ohlcv"]
+        swing = short_swing.enabled(context)
         passed, rejected, audit = rank_universe(
             self.universe, context["market_data"], context.get("scan_filters"),
-            capture_decisions=bool(context.get("capture_scan_decisions")))
+            capture_decisions=bool(context.get("capture_scan_decisions")), swing=swing)
         top = passed[: self.top_n]
 
         # ---- 主线定向补扫（理论方向聚焦）：主线/准主线板块内的强结构票
@@ -139,7 +146,7 @@ class UniverseScannerAgent(BaseAgent):
             hot_etfs = [s.etf for s in sectors
                         if s.in_main_pool
                         or (s.shs >= config.SHS_SUB_POOL
-                            and not math.isnan(s.breadth)
+                            and s.breadth is not None and math.isfinite(s.breadth)
                             and s.breadth >= config.BREADTH_HEALTHY)]
             ml = mainline_tickers(hot_etfs) if hot_etfs else set()
             chosen = {r["ticker"] for r in top}
@@ -165,7 +172,7 @@ class UniverseScannerAgent(BaseAgent):
                 if ticker in chosen:
                     continue
                 checked += 1
-                template = TSSAgent.entry_template_for(stock_data[ticker])
+                template = TSSAgent.entry_template_for(stock_data[ticker], swing=swing)
                 if template is None:
                     unavailable += 1
                     if audit is not None:
@@ -201,6 +208,9 @@ class UniverseScannerAgent(BaseAgent):
             "chain_mapped": f"{sum(1 for c in candidates if c.chain_id)}/{len(candidates)}",
             "top10": [(c.ticker, c.rank_score) for c in candidates[:10]],
         }
+        if swing:
+            context["scan_stats"].update(swing_policy=short_swing.SWING_POLICY,
+                                         minimum_history=config.SCAN_MIN_HISTORY_DAYS)
         if self.include_entry_setups:
             context["scan_stats"]["entry_setup_supplement"] = {
                 "checked": checked, "added": len(candidates) - baseline_selected,

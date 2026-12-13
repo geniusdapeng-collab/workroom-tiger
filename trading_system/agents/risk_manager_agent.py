@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 
-from .. import config
+from .. import config, short_swing, swing_risk
 from ..chains import CHAINS, chain_name_zh
 from ..currency import usd_execution_policy
 from ..data_models import (
@@ -42,10 +42,17 @@ class RiskManagerAgent(BaseAgent):
         chain_map: dict[str, ChainState] = context.get("chain_map", {})
         active = enabled(context)
         budgeted = execution_budgeted(context)
+        swing = short_swing.enabled(context)
+        if swing and not budgeted:
+            raise ValueError("Short-swing plans require a frozen paper budget")
+        state = context.get("portfolio_state")
+        cash = swing_risk.available_cash(state) if swing else None
+        market_score = context.get("swing_market", {}).get("eligible_score")
+        max_positions = min(self.max_picks, config.MAX_PICKS_DEFAULT) if swing else self.max_picks
         diagnostics = {c.ticker: {"ticker": c.ticker, "status": "candidate", "reasons": []}
                        for c in candidates}
         existing_gross, existing_groups, existing_tickers, incomplete_budget = (
-            portfolio_reservations(context.get("portfolio_state"), self.account)
+            portfolio_reservations(state, self.account, swing=swing)
             if budgeted else (0.0, {}, set(), False))
 
         main_sectors = [s for s in sectors if s.in_main_pool]
@@ -70,12 +77,19 @@ class RiskManagerAgent(BaseAgent):
                 f"（D7：满 {grad.get('required')} 笔结算且 DSR 过关才开放标准通道）")
 
         # ---- 闸门（MRS*<4.0 或 Kill Switch 触发 → 禁新开仓）----
-        if not mrs.allow_new_positions:
+        tier_blocked = swing and short_swing.finite(market_score) and market_score < config.MRS_GATE_BLOCK
+        if (not mrs.allow_new_positions or tier_blocked
+                or (swing and (mrs.shock or mrs.mrs_star < config.MRS_GATE_BLOCK))):
             for row in diagnostics.values():
                 row.update(status="rejected", reasons=["kill_switch" if mrs.shock else "market_block"])
             context["rejections"] = rejection_report(list(diagnostics.values()))
             context["action"] = "AVOID"
-            if mrs.shock:
+            if swing:
+                reason = (mrs.shock_reason or "市场冲击" if mrs.shock else
+                          f"风险分档值 {market_score:g} 低于禁开线" if tier_blocked else "市场风险限制生效")
+                view = f"{reason}，停止新增，既有持仓仍按原计划管理"
+                notes.append(view)
+            elif mrs.shock:
                 view = (f"Kill Switch 触发：{mrs.shock_reason} — 停止新开仓，"
                         "优先降总敞口，只允许减仓与对冲（白皮书§10.4）")
                 notes.append(view)
@@ -108,8 +122,12 @@ class RiskManagerAgent(BaseAgent):
         # 每个放行标的的判定要素全透传（报告层"决策依据"直接消费，禁止反推）
         rationale: dict[str, dict] = {}
         light_probe = config.LIGHT_PROBE
-        mrs_light = light_probe["mrs_lo"] <= mrs.mrs_star < config.OPEN_LONG["mrs"]
+        mrs_gate = short_swing.STANDARD_MRS if swing else config.OPEN_LONG["mrs"]
+        tss_gate = short_swing.STANDARD_TSS if swing else config.OPEN_LONG["tss"]
+        mrs_light = light_probe["mrs_lo"] <= mrs.mrs_star < mrs_gate
 
+        if swing and short_swing.finite(market_score):
+            mrs_light = min(market_score, mrs.mrs_star) < mrs_gate
         for c in candidates:
             # 所属板块 SHS：优先产业链映射 ETF，其次 chain ETF，最后中性
             evidence = sector_evidence(c.ticker, c.chain_id, active=active)
@@ -128,7 +146,7 @@ class RiskManagerAgent(BaseAgent):
             if budgeted and c.ticker in existing_tickers:
                 row.update(status="rejected", reasons=["existing_or_pending_position"])
                 continue
-            if budgeted and incomplete_budget:
+            if budgeted and (incomplete_budget or (swing and cash is None)):
                 row.update(status="rejected", reasons=["existing_budget_unverifiable"])
                 continue
 
@@ -137,19 +155,24 @@ class RiskManagerAgent(BaseAgent):
             chain_state = chain_map.get(c.chain_id)
             chain_hot = chain_state.hot if chain_state else False
 
+            sector_row = next((s for s in sectors if s.etf == etf), None)
+            if swing:
+                plan, reason = swing_risk.permit(context, c, sector_row, mrs_light or grad_forced)
+                if reason:
+                    row.update(status="rejected", reasons=[reason])
+                    continue
             # 放行判定（v6.0：与回测共用 gate.pass_gates 单一实现）
             decision = pass_gates(mrs.mrs_star, shs, c.tss_final,
-                                  in_main, in_sub, chain_hot)
+                                  in_main, in_sub, chain_hot, mrs_gate=mrs_gate, tss_gate=tss_gate)
             if not decision.passed:
                 row.update(status="rejected", reasons=gate_reasons(
                     mrs.mrs_star, shs, c.tss_final, in_main=in_main,
                     in_sub=in_sub, chain_hot=chain_hot))
                 continue
-            standard = decision.standard
+            standard = decision.standard and not (swing and (mrs_light or grad_forced))
 
             # ---- S4 合规围栏前置（D2）：市场规则校验先于仓位计算 ----
             entry = c.price
-            sector_row = next((s for s in sectors if s.etf == etf), None)
             breadth = sector_row.breadth if sector_row is not None else None
             no_chase = (isinstance(breadth, (int, float)) and math.isfinite(breadth)
                         and breadth < config.BREADTH_NO_CHASE)
@@ -200,7 +223,8 @@ class RiskManagerAgent(BaseAgent):
                            or not 0 < stop < entry):
                 row.update(status="rejected", reasons=["invalid_entry_or_stop"])
                 continue
-            risk_per_share = abs(entry - stop)
+            risk_per_share = plan["risk_per_share"] if swing else abs(entry - stop)
+            cost = plan["entry_net"] if swing else entry
             if risk_per_share <= 0:
                 row.update(status="rejected", reasons=["invalid_stop_distance"])
                 continue
@@ -209,13 +233,13 @@ class RiskManagerAgent(BaseAgent):
             if shares <= 0:
                 row.update(status="rejected", reasons=["risk_budget_below_one_share"])
                 continue
-            position_usd = shares * entry
+            position_usd = shares * cost
             position_pct = position_usd / self.account
             capped = False
             if position_pct > config.MAX_SINGLE_POSITION_PCT:
                 capped = True
-                shares = int(self.account * config.MAX_SINGLE_POSITION_PCT / entry)
-                position_usd = shares * entry
+                shares = int(self.account * config.MAX_SINGLE_POSITION_PCT / cost)
+                position_usd = shares * cost
                 position_pct = position_usd / self.account
             if budgeted and shares <= 0:
                 row.update(status="rejected", reasons=["position_budget_below_one_share"])
@@ -225,6 +249,8 @@ class RiskManagerAgent(BaseAgent):
             time_stop = next((d for cap_atr, d in config.TIME_STOP_BY_ATR
                               if c.atr_pct <= cap_atr), config.TIME_STOP_DAYS[1])
 
+            if swing:
+                time_stop = short_swing.HOLD_DAYS
             mode = "标准做多" if standard else "轻仓试错"
             if grad_forced:
                 mode += (f"·新市场轻仓（验证期 {grad.get('settled', 0)}"
@@ -260,9 +286,9 @@ class RiskManagerAgent(BaseAgent):
                 # 轻仓试错通道下，MRS 轻仓区（5.5-6.0）或次主线池（SHS 7.0-7.5）
                 # 即为对应门的合法通过路径，否则会出现"被放行但门未过"的记录矛盾。
                 "gate": {
-                    "mrs": {"value": mrs.mrs_star, "threshold": config.OPEN_LONG["mrs"],
+                    "mrs": {"value": mrs.mrs_star, "threshold": mrs_gate,
                             "threshold_probe_light": light_probe["mrs_lo"],
-                            "ok": bool(mrs.mrs_star >= config.OPEN_LONG["mrs"]
+                            "ok": bool(mrs.mrs_star >= mrs_gate
                                        or (decision.passed and not standard and
                                            (mrs_light or (budgeted and in_sub and not in_main)))),
                             **({"probe_channel": "mrs_light" if mrs_light else
@@ -270,32 +296,42 @@ class RiskManagerAgent(BaseAgent):
                                if budgeted else {})},
                     "shs": {"value": shs, "main_pool": bool(in_main),
                             "hot_channel": bool(chain_hot and shs >= config.SHS_SUB_POOL),
-                            "threshold_main": config.SHS_MAIN_POOL,
+                            "threshold_main": short_swing.MAIN_SHS if swing else config.SHS_MAIN_POOL,
                             "threshold_hot": config.SHS_SUB_POOL,
                             "ok": bool(in_main
                                        or (chain_hot and shs >= config.SHS_SUB_POOL)
                                        or (decision.passed and not standard and in_sub))},
-                    "tss": {"value": c.tss_final, "threshold": config.OPEN_LONG["tss"],
+                    "tss": {"value": c.tss_final, "threshold": tss_gate,
                             "threshold_probe": light_probe["tss"],
-                            "ok": c.tss_final >= (config.OPEN_LONG["tss"] if standard
+                            "ok": c.tss_final >= (tss_gate if standard
                                                   else light_probe["tss"])},
                 },
             }
-            card = self._trade_card(c, mrs, shs, entry, stop, shares, size_ratio, mode)
+            if swing:
+                detail = rationale[c.ticker]
+                detail.update(tss_raw=c.tss, entry_setup=plan, entry=entry, stop=stop,
+                              risk_per_share=risk_per_share, eligible_market_score=market_score)
+                detail["gate"]["mrs"].update(eligible_value=market_score, ok=True)
+                detail["gate"]["shs"].update(hot_channel=False)
+                detail["gate"]["tss"].update(raw_value=c.tss)
+            card = "" if swing else self._trade_card(c, mrs, shs, entry, stop, shares, size_ratio, mode)
             if event_note:
                 card += f"\n  事件折扣: {event_note}"
             picks.append(TradePick(
                 ticker=c.ticker, tss_final=c.tss_final, tos=c.tos,
-                entry_template=c.entry_template, entry_price=round(entry, 2),
-                stop_price=round(stop, 2), shares=shares,
+                entry_template=c.entry_template, entry_price=entry if swing else round(entry, 2),
+                stop_price=stop if swing else round(stop, 2), shares=shares,
                 position_pct=round(position_pct, 4), risk_usd=round(r_usd, 0),
                 chain=c.chain_id, sector=etf, card=card,
                 time_stop_days=time_stop, event_note=event_note,
             ))
             row.update(status="provisional", reasons=[])
 
-        picks.sort(key=lambda p: p.tos, reverse=True)
-        max_new = max(0, self.max_picks - len(existing_tickers)) if budgeted else self.max_picks
+        if swing:
+            picks.sort(key=lambda p: swing_risk.priority(p, rationale))
+        else:
+            picks.sort(key=lambda p: p.tos, reverse=True)
+        max_new = max(0, max_positions - len(existing_tickers)) if budgeted else max_positions
         if not budgeted:
             for discarded in picks[max_new:]:
                 diagnostics[discarded.ticker].update(status="rejected", reasons=["position_slots_exhausted"])
@@ -312,24 +348,34 @@ class RiskManagerAgent(BaseAgent):
                     diagnostics[pick.ticker].update(status="rejected", reasons=["position_slots_exhausted"])
                     continue
                 group = risk_group(pick.chain, pick.sector)
-                risk_per_share = abs(pick.entry_price - pick.stop_price)
-                max_chain = max(0.0, self.account * config.MAX_CHAIN_RISK_PCT - used_groups.get(group, 0.0))
+                detail = rationale[pick.ticker]
+                groups = detail["entry_setup"]["risk_groups"] if swing else [group]
+                risk_per_share = detail["risk_per_share"] if swing else abs(pick.entry_price - pick.stop_price)
+                cost = detail["entry_setup"]["entry_net"] if swing else pick.entry_price
+                occupied = max(used_groups.get(key, 0.0) for key in groups)
+                max_chain = max(0.0, self.account * config.MAX_CHAIN_RISK_PCT - occupied)
                 max_gross = max(0.0, (gross_cap - used_gross) * self.account)
+                if swing and cash < cost:
+                    diagnostics[pick.ticker].update(status="rejected", reasons=["cash_exhausted"])
+                    continue
                 permitted = min(pick.shares, int(max_chain / risk_per_share),
-                                int(max_gross / pick.entry_price))
+                                int((min(max_gross, cash) if swing else max_gross) / cost))
                 if permitted <= 0:
                     reason = "group_risk_budget_exhausted" if max_chain < risk_per_share else "gross_budget_exhausted"
                     diagnostics[pick.ticker].update(status="rejected", reasons=[reason])
                     continue
                 pick.shares = permitted
-                pick.position_pct = round(permitted * pick.entry_price / self.account, 6)
-                pick.risk_usd = round(permitted * risk_per_share, 6)
-                used_groups[group] = used_groups.get(group, 0.0) + pick.risk_usd
-                used_gross += permitted * pick.entry_price / self.account
-                detail = rationale[pick.ticker]
+                pick.position_pct = (permitted * cost / self.account if swing else
+                                     round(permitted * cost / self.account, 6))
+                pick.risk_usd = (permitted * risk_per_share if swing else round(permitted * risk_per_share, 6))
+                for key in groups:
+                    used_groups[key] = used_groups.get(key, 0.0) + pick.risk_usd
+                used_gross += permitted * cost / self.account
+                if swing:
+                    cash -= permitted * cost
                 detail.update(shares=permitted, position_pct=pick.position_pct,
                               r_usd=pick.risk_usd, risk_group=group)
-                pick.card = self._trade_card(
+                pick.card = swing_risk.card(pick, detail) if swing else self._trade_card(
                     next(c for c in candidates if c.ticker == pick.ticker), mrs,
                     detail["shs"], pick.entry_price, pick.stop_price, permitted,
                     detail["size_ratio"], detail["mode"])
@@ -378,6 +424,9 @@ class RiskManagerAgent(BaseAgent):
             action, view = "HOLD", "轻仓试探区 — 只做最高质量结构，严格止损，减少隔夜"
         else:
             action, view = "BUY", "可按推荐仓位建仓（分批 40/40/20）"
+        if swing and picks:
+            action = "HOLD" if mrs_light or grad_forced else "BUY"
+            view = "仅在批准价格区间内按首个开盘复核，单次入场，不加仓"
         if not picks:
             action, view = "WAIT", "无达标标的 — 宁可错过，不可做错（理论§1.3）"
         if currency_policy["execution_blocked"]:
@@ -395,7 +444,7 @@ class RiskManagerAgent(BaseAgent):
             context["entry_budget"] = {"schema": "tiger.entry-budget.v1", "gross_cap": gross_cap,
                 "single_cap": config.MAX_SINGLE_POSITION_PCT,
                 "group_risk_pct": config.MAX_CHAIN_RISK_PCT,
-                "risk_pct": config.RISK_R_PCT, "max_positions": self.max_picks,
+                "risk_pct": config.RISK_R_PCT, "max_positions": max_positions,
                 "known_at": trade_date, "existing_gross_reserved": existing_gross}
         self.log.info("风控放行: action=%s picks=%s", action, [p.ticker for p in picks])
         return picks

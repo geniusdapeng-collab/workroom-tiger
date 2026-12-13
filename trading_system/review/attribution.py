@@ -36,6 +36,8 @@ VIOLATIONS: dict[str, str] = {
 _EXIT_TYPES = (
     ("保护性止盈", "盈利保护"),
     ("止损离场", "结构止损"),
+    ("跳空低开触发止损", "结构止损"),
+    ("风险事件退出", "风险退出"),
     ("时间止损", "时间止损"),
     ("作废", "作废"),
 )
@@ -113,7 +115,7 @@ def detect_violations(rec: dict, snapshot: dict | None = None) -> list[str]:
     r_live = rec.get("r_live")
     if rec.get("status") == "open" and r_live is not None and float(r_live) <= -1.0:
         hits.append("V5")
-    if rec.get("protected") is False:
+    if rec.get("protected") is False and not (rec.get("swing_policy") and rec.get("status") == "closed"):
         live = float(r_live) if r_live is not None else float(rec.get("r") or 0.0)
         if rec.get("status") == "closed" and rec.get("r") is not None:
             live = float(rec["r"])
@@ -154,10 +156,11 @@ def _rule_inputs(rec, snap):
                else verdict(earnings_known, *earnings_fields)),
         "V5": (("not_applicable", ["status"]) if status != "open"
                else verdict(_finite(rec.get("r_live")), "r_live")),
-        "V6": verdict(_finite(evidence_r) and (evidence_r < config.PROFIT_PROTECT_R
+        "V6": (("not_applicable", ["status"]) if rec.get("swing_policy") and status == "closed"
+               else verdict(_finite(evidence_r) and (evidence_r < config.PROFIT_PROTECT_R
                      or type(rec.get("protected")) is bool),
                      *(["r" if status == "closed" else "r_live", "protected"]
-                       if type(rec.get("protected")) is bool else ["r" if status == "closed" else "r_live"])),
+                       if type(rec.get("protected")) is bool else ["r" if status == "closed" else "r_live"]))),
     }
 
 

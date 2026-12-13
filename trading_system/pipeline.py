@@ -783,6 +783,7 @@ def run_pipeline(
                 scan_filt, prefilter_note, session, close_binding)
 
     intelligence = bool(execution is not None and getattr(execution, "intelligence", False))
+    swing = intelligence and execution.authoritative_paper
     intelligence_state = None
     if intelligence:
         from .intelligence_workflow import build_frontier
@@ -794,7 +795,7 @@ def run_pipeline(
             frontier = build_frontier(market_data, universe, security_roster["symbols"],
                 as_of=execution.admitted_at, market_snapshot_ref=market_ref,
                 portfolio_state=portfolio_state, scan_filters=scan_filt, sector_symbols=spec.sector_symbols,
-                research_scope=getattr(execution, "research_scope", None))
+                research_scope=getattr(execution, "research_scope", None), swing=swing)
             frontier_stage.output(frontier)
 
     with tracer.step("search.collect", {"chains": CHAIN_TOPICS, "sectors": SECTOR_TOPICS,
@@ -1004,6 +1005,10 @@ def run_pipeline(
     active = execution is not None and execution.policy.policy_id == ACTIVE_POLICY_ID
     if execution is not None:
         context.update(paper_execution_budgeted=True, portfolio_state=portfolio_state)
+    if swing:
+        from . import swing_workflow, swing_calendar
+        execution.swing_frames = swing_workflow.prepare_budget(context, execution.admitted_at)
+        account_usd = context["swing_equity"]
     if required:
         context["capture_scan_decisions"] = True
     if active:
@@ -1053,6 +1058,9 @@ def run_pipeline(
                      "trade_date": trade_date, "account_usd": account_usd, "max_picks": max_picks,
                      "calendar": event_calendar.to_dict() if event_calendar else None,
                      "tech_signal_map": context["tech_signal_map"]}) as stage:
+        if swing:
+            swing_workflow.check_calendar(context, execution.admitted_at, lambda method, request:
+                execution.call_io(method, request, lambda: swing_calendar.collect(request)))
         picks = RiskManagerAgent(provider, account_usd=account_usd,
                                  max_picks=max_picks).execute(context)
 
@@ -1175,6 +1183,7 @@ def run_pipeline(
                 "selection_price_window": {s: close_series(frame.tail(32), trade_date)
                                            for s, frame in stock_data.items() if frame is not None},
                 "scan_stats": context.get("scan_stats", {}),
+                **(swing_workflow.disclosure(context) if swing else {}),
                 "elapsed_s": round(time.time() - started, 1),
                 "universe_mode": universe_mode,
                 "universe_source": universe_source,

@@ -18,12 +18,11 @@ import math
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-
 from . import config
 from .currency import ACCOUNT_CURRENCY, require_usd_records, require_usd_result
 from .ledger_io import write_json_atomic
 from .redline.execution import EvidenceWriteError, ExecutionContractError, StrictObservationError
+from .stats import closed_stats
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +196,7 @@ class Journal:
         rec.update(entry=round(entry_raw, 2), entry_date=str(dates[entry_i]))
         if res.exit_i >= 0:
             rec.update(status="closed", exit=round(res.exit_price, 2),
-                       exit_date=str(dates[res.exit_i]), r=round(res.r, 3),
+                       exit_date=str(dates[res.exit_i]), r=res.r,
                        win=bool(res.r > 0), note=res.reason)
             return
         # 仍未到期：记录浮动 R（净口径）
@@ -226,31 +225,21 @@ class Journal:
         records = [r for r in self.records if r.get("accounting_basis") == "paper_execution"] if paper_only else self.records
         closed = [r for r in records if r["status"] == "closed" and r.get("r") is not None]
         open_n = sum(1 for r in records if r["status"] == "open")
-        rs = [r["r"] for r in closed]
-        wins = [r for r in rs if r > 0]
-        losses = [r for r in rs if r <= 0]
-
-        def agg(sub):
-            if not sub:
-                return {"n": 0, "win_rate": 0.0, "avg_r": 0.0}
-            w = sum(1 for x in sub if x > 0)
-            return {"n": len(sub), "win_rate": round(w / len(sub), 3),
-                    "avg_r": round(float(np.mean(sub)), 3)}
-
-        by_template: dict[str, list[float]] = {}
-        for r in closed:
-            by_template.setdefault(r.get("template") or "无", []).append(r["r"])
+        amounts = [r["pnl_usd"] if paper_only and "pnl_usd" in r else r["r"] for r in closed]
+        gains = math.fsum(value for value in amounts if value > 0)
+        losses = -math.fsum(value for value in amounts if value < 0)
+        summary = closed_stats(closed)
+        if not paper_only and not closed:
+            # Preserve the old numeric API for non-authoritative hypotheses.
+            summary.update(win_rate=0.0, expectancy_r=0.0)
+            for recent in ("last20", "last50"):
+                summary[recent].update(win_rate=0.0, avg_r=0.0)
         return {
-            "closed": len(closed), "open": open_n,
-            "win_rate": round(len(wins) / len(rs), 3) if rs else 0.0,
-            "expectancy_r": round(float(np.mean(rs)), 3) if rs else 0.0,
-            "profit_factor": round(sum(wins) / abs(sum(losses)), 2)
-                if losses and sum(losses) != 0 else (float("inf") if wins else 0.0),
-            "total_r": round(sum(rs), 2),
-            "last20": agg(rs[-20:]),
-            "last50": agg(rs[-50:]),
-            "by_template": {k: agg(v) for k, v in sorted(by_template.items())},
+            **summary, "open": open_n,
+            "profit_factor": round(gains / losses, 2) if losses else None,
             **({"accounting_basis": "paper_execution",
                 "legacy_hypotheses": len(self.records) - len(records),
+                "expired": sum("expired" in r.get("paper_event_ids", {}) for r in records),
+                "rejected": sum("rejected" in r.get("paper_event_ids", {}) for r in records),
                 "pending": sum(r["status"] == "pending" for r in records)} if paper_only else {}),
         }

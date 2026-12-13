@@ -4,6 +4,16 @@ Tiger 是一个用于多市场投研与**模拟资产管理**的系统。研究�
 
 [English](README_EN.md) · [系统怎么工作](#系统怎么工作) · [示例界面](#示例界面) · [快速开始](#快速开始交易内核) · [Agent 操作指南](docs/TIGER-OPERATOR.md)
 
+## 美股短线交易白皮书
+
+[《TigerBot 美股短线交易白皮书》 · 2026.12.12 版，32 页](reports/AI短线美股交易白皮书_20261212.pdf) · [可编辑正文](reports/AI短线美股交易白皮书_20261212.md) · [7 月历史版](reports/AI短线美股交易白皮书_20260730.pdf)
+
+Tiger 的 `us-public-intelligence-paper-v2` 在新增的美股普通做多纸面计划中采用 `us-short-swing-v1`。A 股、港股、演示和其他历史流程沿用各自的规则。
+
+第 13–15 页讲三种买点，第 17–19 页演示怎样扣除双边成本、复算价格和股数上限。第 25 页用同一份计划对照三个开盘价。新计划只在下一合格交易时段有效，首次模拟成交记作 D1，D3 复核，常规计划于 D5 退出。延长至最迟 D15 仅供独立研究。
+
+适用版本以每次报告和批准记录为准。选股方向、纸面净胜率和实际成交分开核算。示例不代表真实收益，发布规则本身不能证明胜率提高。
+
 ## 系统怎么工作
 
 1. **筛选并固定候选。** Python 内核按市场、流动性和历史数据筛选标的。受控公开美股研究采用 `us-public-intelligence-paper-v2`，从高流动性扫描池产生独立数值候选。
@@ -125,7 +135,7 @@ pnpm setup && pnpm preview:all
 | 文档 | 说明 |
 |---|---|
 | [docs/CAISHEN_README.md](docs/CAISHEN_README.md) | 交易内核完整文档 |
-| [reports/AI短线美股交易白皮书_20260730.pdf](reports/AI短线美股交易白皮书_20260730.pdf) | 交易理念白皮书（最高纪律） |
+| [《TigerBot 美股短线交易白皮书》](reports/AI短线美股交易白皮书_20261212.pdf) · [Markdown](reports/AI短线美股交易白皮书_20261212.md) | 2026.12.12 版，选股、纸面执行与验证规范 |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | WorkLoom 治理外壳接入设计 |
 | [docs/PROJECT_INTRO.md](docs/PROJECT_INTRO.md) / [docs/PROJECT_INTRO_EN.md](docs/PROJECT_INTRO_EN.md) | 项目介绍（中文详细版 / English） |
 | [README_EN.md](README_EN.md) | English README |

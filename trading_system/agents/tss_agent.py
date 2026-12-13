@@ -3,7 +3,7 @@
 对扫描器产出的每只候选，用真实 OHLCV 计算：
   S_structure = 0.40*距关键位 + 0.40*突破回踩质量 + 0.20*流动性真空
   S_momentum  = 0.40*均线结构 + 0.35*波动收缩(ATR14/ATR50) + 0.25*ADX14
-  S_options   = 期权数据缺失 → 中性 5 分 + evidence 记录
+  S_options   = 期权数据缺失 → 剔除并记录
   TSS         = 0.40*structure + 0.40*momentum + 0.20*options
 
 入场模板（理论 §4.2）：
@@ -20,7 +20,7 @@ import math
 
 import pandas as pd
 
-from .. import config
+from .. import config, short_swing
 from ..data_models import ChainState, StockCandidate
 from ..indicators import (
     aggregate, extract_structure_features, last, score_adx,
@@ -45,19 +45,35 @@ class TSSAgent(BaseAgent):
         tech_bonus_map: dict[str, float] = context.get("tech_bonus_map", {})
         tech_signals: dict = context.get("tech_signal_map", {})
 
+        swing = short_swing.enabled(context)
         for c in candidates:
             df = stock_data.get(c.ticker)
             if df is None or len(df) < self.MIN_HISTORY:
                 continue
-            if context.get("options_store") is not None:
+            if swing:
+                if not short_swing.valid_history(df):
+                    continue
+                setup = short_swing.detect_setup(df)
+                self._score(c, df, options_store=context.get("options_store"), swing=True, setup=setup)
+            elif context.get("options_store") is not None:
                 self._score(c, df, options_store=context["options_store"])
             else:
                 self._score(c, df)
             bonus = chain_bonus(chain_map.get(c.chain_id))
             tech_hint = tech_bonus_map.get(c.chain_id, 1.0)
+            if swing:
+                from ..activity import risk_groups
+                groups = risk_groups(c.ticker, c.chain_id, c.sector_etf)
+                status = short_swing.chain_risk(groups, context.get("tech_signals", []))
+                if status or bonus < 1 or tech_hint < 1:
+                    # No positive offset to a known or unresolved chain risk.
+                    bonus, tech_hint = min(1.0, bonus), min(1.0, tech_hint)
+                if status:
+                    c.evidence.append("存在严重产业链风险，禁止新增" if status == "severe_chain_risk"
+                                      else "子链风险证据待核，暂停新增")
             if tech_hint != 1.0:
                 bonus = round(max(0.85, min(config.CHAIN_BONUS_MAX, bonus * tech_hint)), 4)
-                sig = tech_signals.get(c.chain_id)
+                sig = None if swing else tech_signals.get(c.chain_id)
                 note = (f"科技链景气 {sig.prosperity}/10" if sig and sig.prosperity is not None
                         else "科技链加成")
                 c.evidence.append(f"{note} → 额外加成 ×{tech_hint:.3f}")
@@ -67,18 +83,24 @@ class TSSAgent(BaseAgent):
                 c.evidence.append(
                     f"产业链加成 ×{bonus:.3f}（{chain_name_zh(c.chain_id)}）→ TSS_final={c.tss_final}")
 
-        candidates.sort(key=lambda x: x.tss_final, reverse=True)
+        if swing:
+            candidates.sort(key=lambda x: (-min(x.tss, x.tss_final), x.ticker))
+        else:
+            candidates.sort(key=lambda x: x.tss_final, reverse=True)
         context["watchlist"] = candidates
         self.log.info("TSS 完成: %s", [(c.ticker, c.tss_final, c.entry_template) for c in candidates[:10]])
         return candidates
 
     # ------------------------------------------------------------
 
-    def _score(self, c: StockCandidate, df: pd.DataFrame, *, options_store=None) -> None:
+    def _score(self, c: StockCandidate, df: pd.DataFrame, *, options_store=None,
+               swing=False, setup: short_swing.Setup | None = None) -> None:
         f = extract_structure_features(df)
-        close = df["Close"]
-        vol = df["Volume"]
-
+        if setup is not None:
+            f.update(key_level=setup.key_level, d_atr=(f["close"] - setup.key_level) / f["atr14"])
+            if setup.template in {"A", "B"}:
+                f["flags"].update(breakout=True, volume_burst=True, weak_volume=False,
+                                  retest_ok=setup.template == "A", reclose_high=setup.template == "A")
         # ---- S_structure ----
         a = score_dist_to_key(f["d_atr"])
         b = score_breakout_quality(f["flags"])
@@ -93,8 +115,12 @@ class TSSAgent(BaseAgent):
         c.s_momentum = aggregate({"A": ma, "B": vc_score, "C": adx_score}, config.TSS_MOMENTUM_AGG)
 
         # ---- S_options（真实期权链 + 历史分位；缺失/样本不足 → None 再归一化）----
-        opt = (score_options(c.ticker, self.provider, store=options_store)
-               if options_store is not None else score_options(c.ticker, self.provider))
+        if swing:
+            opt = score_options(c.ticker, self.provider, store=options_store,
+                                swing_session=df.index[-1].date())
+        else:
+            opt = (score_options(c.ticker, self.provider, store=options_store)
+                   if options_store is not None else score_options(c.ticker, self.provider))
         c.s_options = opt["s_options"]              # None 表示缺失，聚合时剔除
         opt_evidence = opt["evidence"]
         for m in opt.get("missing", []):
@@ -109,9 +135,18 @@ class TSSAgent(BaseAgent):
 
         # ---- 入场模板检测 ----
         c.key_level = f["key_level"]
-        c.entry_template = self._detect_template(f, df)
-        c.stop_plan = self._stop_plan(c, f)
-        c.stop_price = self._stop_price(c, f)     # v6.0：结构化止损价（消灭正则解析）
+        if swing:
+            c.entry_template = setup.template if setup else ""
+            c.stop_price = setup.stop_price if setup else 0.0
+            c.stop_plan = (f"{setup.template} 形态失效，初始止损 {setup.stop_price:.4f}"
+                           if setup else "尚无短线确认，仅观察")
+            if setup:
+                c.evidence.append(f"原始锚点 {setup.anchor_date}，确认日 {setup.confirmation_date}，"
+                                  f"关键位 {setup.key_level:.4f}，止损 {setup.stop_price:.4f}")
+        else:
+            c.entry_template = self._detect_template(f, df)
+            c.stop_plan = self._stop_plan(c, f)
+            c.stop_price = self._stop_price(c, f)
 
         vc_txt = f"{vc_score}分" if vc_score is not None else "缺失"
         adx_txt = f"{adx_score}分" if adx_score is not None else "缺失"
@@ -135,8 +170,13 @@ class TSSAgent(BaseAgent):
         return 0.5
 
     @classmethod
-    def entry_template_for(cls, df: pd.DataFrame) -> str | None:
+    def entry_template_for(cls, df: pd.DataFrame, *, swing=False) -> str | None:
         """Check the TSS entry gate from OHLCV, or report unavailable features."""
+        if swing:
+            if not short_swing.valid_history(df):
+                return None
+            setup = short_swing.detect_setup(df)
+            return setup.template if setup else ""
         complete = df.dropna()
         if len(df) < cls.MIN_HISTORY or complete.empty:
             return None

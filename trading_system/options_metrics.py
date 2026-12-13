@@ -7,8 +7,7 @@
   → 映射表打分（A/B/C）→ 加权聚合 S_options
 
 诚实降级原则：
-  - 期权链获取失败 → 三个子项全部中性 5 分 + missing 记录
-  - 历史样本不足（< MIN_OBS 条）→ 中性 5 分 + evidence 注明"样本积累中"
+  - 期权链获取失败或样本不足 → 剔除不可用项并记录缺失。
   分位数只在真实积累的历史上计算，绝不伪造。
 """
 
@@ -116,6 +115,7 @@ class OptionsHistoryStore:
             "pcr_oi": snap.get("pcr_oi"),
             "atm_iv": snap.get("atm_iv"),
             "call_oi": snap.get("call_oi"),
+            **{k: snap[k] for k in ("observed_date", "contract_scope") if k in snap},
         }
         if self.strict:
             for key in ("pcr_oi", "atm_iv", "call_oi"):
@@ -153,7 +153,7 @@ class OptionsHistoryStore:
 
 
 def score_options(ticker: str, provider, store: OptionsHistoryStore | None = None,
-                  persist: bool = True) -> dict:
+                  persist: bool = True, *, swing_session: date | None = None) -> dict:
     """计算单标的期权维度 A/B/C 子分与聚合分。
 
     s_options=None 表示缺失（上游聚合时再归一化剔除，而非钉向中性 5）。
@@ -179,7 +179,17 @@ def score_options(ticker: str, provider, store: OptionsHistoryStore | None = Non
     if is_synthetic(provider):
         persist = False
     store = store or OptionsHistoryStore()
+    if swing_session is not None:
+        # Record the observation day and a stable contract universe only when
+        # supplied. A ledger write date alone cannot attest to option freshness.
+        snap = dict(snap)
+        if not isinstance(snap.get("observed_date"), str):
+            snap.pop("observed_date", None)
+        if not isinstance(snap.get("contract_scope"), str) or not snap["contract_scope"].strip():
+            snap.pop("contract_scope", None)
     hist = store.append(ticker, snap) if persist else (store.load(ticker) + [snap])
+    if swing_session is not None:
+        return _swing_options(hist, swing_session)
 
     def _num(v) -> float:
         """缺失/None/NaN 统一归一为 NaN（v5.4：旧代码遇显式 None 直接 TypeError）。"""
@@ -236,3 +246,59 @@ def score_options(ticker: str, provider, store: OptionsHistoryStore | None = Non
         "raw": {"pcr_oi": pcr, "atm_iv": iv, "call_oi": call_oi,
                 "call_oi_chg": call_oi_chg, "obs": len(hist)},
     }
+
+
+def _swing_options(history: list[dict], session: date) -> dict:
+    """Only verified comparable observations contribute to the new strategy."""
+    from .market_close import next_scheduled_close, scheduled_open
+
+    def positive(row, field):
+        v = row.get(field)
+        return type(v) in (int, float) and math.isfinite(v) and v > 0
+
+    current = history[-1]
+    comparable = {}
+    scope = current.get("contract_scope")
+    if (isinstance(scope, str) and scope.strip()
+            and current.get("observed_date") == session.isoformat()):
+        for row in history:
+            if row.get("contract_scope") != scope:
+                continue
+            try:
+                observed = date.fromisoformat(row.get("observed_date"))
+            except (ValueError, TypeError):
+                continue
+            if observed <= session and scheduled_open(observed):
+                comparable[observed] = row
+    changes, today = [], None
+    days = sorted(comparable)
+    for prev, cur in zip(days, days[1:]):
+        a, b = comparable[prev], comparable[cur]
+        if (next_scheduled_close(prev).date() == cur and positive(a, "call_oi")
+                and positive(b, "call_oi")):
+            change = b["call_oi"] / a["call_oi"] - 1
+            changes.append(change)
+            if cur == session:
+                today = change
+
+    def score(field, mapping):
+        values = [r[field] for r in comparable.values() if positive(r, field)]
+        if len(values) >= MIN_OBS and positive(current, field):
+            return mapping(_pct_rank(values, current[field]))
+        return None
+
+    # Gross OI growth is not directional. Without a corroborating PCR or IV
+    # reading it is retained for inspection only, and never raises the score.
+    b = score("pcr_oi", score_crowding_neutral_best)
+    c = score("atm_iv", score_iv_pct_tss)
+    a = (score_from_quantile(_pct_rank(changes, today))
+         if today is not None and len(changes) >= MIN_OBS else None)
+    combined = None
+    if b is not None or c is not None:
+        base = aggregate({"B": b, "C": c}, config.TSS_OPTIONS_AGG)
+        combined = min(base, aggregate({"A": a, "B": b, "C": c}, config.TSS_OPTIONS_AGG))
+    missing = [k for k, v in (("call_oi_chg", a), ("pcr_oi", b), ("atm_iv", c)) if v is None]
+    return {"A": a, "B": b, "C": c, "s_options": combined, "missing": missing,
+            "raw": {"call_oi_chg": today, "valid_pairs": len(changes), "obs": len(days)},
+            "evidence": (f"期权：同合约范围已核实 {len(days)} 日，连续变化 {len(changes)} 对，"
+                         f"有效评分 {combined if combined is not None else '不足，剔除'}。")}

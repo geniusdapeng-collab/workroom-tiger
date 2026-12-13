@@ -3,8 +3,8 @@
 定位：公开验证 AI 投资能力的 Paper Trading 台账。每日跟随系统全链路产出记账：
   - 信号节拍：T 日收盘后产生信号 → **T+1 日开盘价成交**（无未来函数，
     公开战绩抗质疑）；
-  - 出场纪律：止损（盘中触及按止损价，跳空低开按开盘价）/ 时间止损
-    （7 个交易日未推进）/ 盈利保护（浮盈 ≥2R 止损上移至成本线）；
+  - 短线版按实际开盘与双边成本核定风险，次日起执行盈利保护，D5 预定退出。
+    旧仓继续沿用其登记时的保护和时间规则。
   - AVOID 日：禁止新开仓（pending 不落），现持仓继续按出场纪律管理；
     HOLD（轻仓试探区）日出战的轻仓信号照常登记——与 journal 落账口径互为镜像
     （白皮书 §9.1：HOLD=轻仓试探区"只做最高质量结构"；§15.2：小G 与 journal 镜像）；
@@ -20,7 +20,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
 
 from . import config
@@ -65,6 +66,27 @@ def friction_bps(adv: float) -> float:
     return config.COST_BPS
 
 
+def preview_account(state: dict, trade_date: str | date, paper, provider=None) -> dict:
+    """Settle already approved plans on a private, non-persistable copy.
+
+    The same completed observations must be used in production and proof.
+    No closing decision is available yet, so no new signal can be issued here.
+    """
+    from .data_models import PipelineResult
+    day = trade_date.isoformat() if isinstance(trade_date, date) else trade_date
+    book = SimEngine.in_memory(state)
+    result = PipelineResult(day, provider or "paper", action="WAIT",
+                            raw={"paper_execution_budgeted": True})
+    transition = book.step(day, result, None, paper=paper, run_id="preview",
+                           references={"account_version_before": None}, persist=False)
+    complete = paper.completed_session.isoformat()
+    book.state["valuation_incomplete"] = bool(
+        transition["observation_status"]["missing"]
+        or any(p["entry_date"] <= complete and p.get("last_bar_date", "") < complete
+               for p in book.state["positions"]))
+    return book.state
+
+
 class SimEngine:
     def __init__(self, path: str, initial_cash: float = 100_000.0):
         self.path = path
@@ -77,6 +99,16 @@ class SimEngine:
             "closed": [], "equity_curve": [], "ops_log": [],
         }
         self.initial_cash = self.state["initial_cash"]
+
+    @classmethod
+    def in_memory(cls, state: dict):
+        """Detached accounting simulation for a frozen pre-trade account."""
+        require_usd_sim_state(state, scope="模拟盘预演")
+        engine = cls.__new__(cls)
+        engine.path = None
+        engine.state = deepcopy(state)
+        engine.initial_cash = engine.state["initial_cash"]
+        return engine
 
     # ---------------------------------------------------------------- 持久化
     def _load(self) -> dict | None:
@@ -102,6 +134,8 @@ class SimEngine:
         return state
 
     def save(self) -> None:
+        if self.path is None:
+            raise ValueError("Cannot persist an account preview")
         require_usd_sim_state(self.state, scope=f"模拟盘账本 {self.path}")
         write_json_atomic(self.path, self.state, indent=1)
 
@@ -198,6 +232,8 @@ class SimEngine:
                     refuse(p, "legacy_signal_unbound")
                     ops.append(f"⏸️ {p['ticker']} 历史信号缺执行证据，释放待成交预算")
                     continue
+                if p.get("entry_budget") != signal["entry_budget"]:
+                    raise ValueError("Pending budget differs from its registered paper signal")
                 expected = signal["planned_open_session"]
                 if trade_date > expected:
                     refuse(p, "SIGNAL_EXPIRED", kind="expired")
@@ -229,7 +265,12 @@ class SimEngine:
             if bar_date <= p["signal_date"] or bar.open <= 0:
                 still_pending.append(p)          # 必须是信号之后的真实交易日
                 continue
-            fill = round(bar.open, 2)
+            swing = budgeted and p["entry_budget"].get("schema") == "tiger.pending-budget.v2"
+            if swing and facts is not None and facts.missing:
+                refuse(p, "opening_holdings_valuation_unavailable", bar=bar)
+                ops.append(f"⏸️ {p['ticker']} 存在缺失的持仓行情，取消新增风险")
+                continue
+            fill = bar.open if swing else round(bar.open, 2)
             if facts is not None and p["entry_ref"] > 0 and abs(fill / p["entry_ref"] - 1) > 0.35:
                 refuse(p, "corporate_action_or_extreme_open_gap", bar=bar)
                 ops.append(f"⚠️ {p['ticker']} 开盘与信号价偏离超过 35%，待核对公司行动")
@@ -251,7 +292,9 @@ class SimEngine:
                 refuse(p, "signal_budget_invalid", bar=bar)
                 ops.append(f"⏸️ {p['ticker']} 信号时点成本证据无效，释放待成交预算")
                 continue
-            fill_net = round(fill * (1 + bps / 10_000), 4)
+            fill_net = fill * (1 + bps / 10_000)
+            if not swing:
+                fill_net = round(fill_net, 4)
             cost = shares * fill_net
             allocation = None
             if budgeted:
@@ -287,7 +330,7 @@ class SimEngine:
                 ops.append(f"⏸️ {p['ticker']} 敞口将达 {(invested_now + cost) / equity_est:.0%}"
                            f" 超上限 {cap:.0%}，顺延（仓位是风险预算，不是观点表达）")
                 continue
-            s["cash"] = round(s["cash"] - cost, 2)
+            s["cash"] = s["cash"] - cost if swing else round(s["cash"] - cost, 2)
             s["positions"].append({
                 "ticker": p["ticker"], "shares": shares, "entry_price": fill_net,
                 "stop": p["stop_price"], "entry_date": bar_date,
@@ -300,13 +343,18 @@ class SimEngine:
                 "entry_raw": fill, "friction_bps": bps,
                 "bars_held": 0,
                 **({"signal_id": p["signal_id"], "last_price": fill_net} if facts else {}),
+                **({"swing_policy": allocation["budget"]["entry_setup"]["policy"],
+                    "initial_stop": p["stop_price"], "time_stop_days": 5,
+                    "risk_groups": allocation["budget"]["entry_setup"]["risk_groups"]}
+                   if swing else {}),
                 **({"risk_group": allocation["risk_group"], "entry_budget": allocation["budget"],
                     "opening_allocation": allocation} if allocation else {}),
             })
             if facts is not None:
                 facts.emit(p["signal_id"], "filled", bar_date, bar=bar, fill={
                     "entry": fill_net, "entry_raw": fill, "shares": shares,
-                    "friction_cost": round(shares * (fill_net - fill), 2),
+                    "friction_cost": allocation["entry_friction_cost"] if swing
+                    else round(shares * (fill_net - fill), 2),
                     "risk_usd": s["positions"][-1]["risk_usd"],
                 })
             ops.append(f"🟢 买入 {p['ticker']} {shares} 股 @ {fill:.2f}"
@@ -317,6 +365,21 @@ class SimEngine:
         if paper is not None:
             self._manage_completed(paper, paper.completed_session, ops, facts)
             s["paper_last_closed_open"] = paper.completed_session.isoformat()
+            # A shock learned at this close can affect only the following
+            # session. Do not use it to cancel or time the earlier opening.
+            for pos in s["positions"]:
+                if not pos.get("swing_policy") or pos.get("risk_exit_on"):
+                    continue
+                setup = pos["entry_budget"]["entry_setup"]
+                event = paper.earnings_dates.get(pos["ticker"])
+                shock = getattr(getattr(result, "mrs", None), "shock", False) is True
+                changed = (event and event != setup["earnings_date"]
+                           and event <= setup["event_clear_to"])
+                if shock or changed:
+                    pos["risk_exit_on"] = next_scheduled_close(session).date().isoformat()
+                    facts.emit(pos["signal_id"], "risk_exit_scheduled", trade_date,
+                               reason="market_shock" if shock else "earnings_changed")
+                    ops.append(f"⚠️ {pos['ticker']} 风险事件，预定下个交易日开盘退出")
         else:
             self._manage_positions(dated_bar, ops, source, budgeted)
 
@@ -418,13 +481,24 @@ class SimEngine:
                 if value is None:
                     facts.emit(pos.get("signal_id"), "completed_unavailable", session.isoformat(),
                                reason="BAR_UNAVAILABLE")
+                    if pos.get("swing_policy"):
+                        # A suspended session is still part of the D5 calendar.
+                        # If the bar is later supplied before resumption, replay
+                        # it. Never assume a stop or a price for an absent bar.
+                        for later in required_sessions(session, through):
+                            resumed = paper.completed(ticker, later)
+                            if resumed is not None:
+                                observed[ticker] = resumed
+                                break
+                            facts.emit(pos.get("signal_id"), "completed_unavailable",
+                                       later.isoformat(), reason="BAR_UNAVAILABLE")
                     continue
                 observed[ticker] = value
             if not observed:
                 return
-            self._manage_positions(observed.get, ops, None, True, facts=facts)
+            self._manage_positions(observed.get, ops, None, True, facts=facts, paper=paper)
 
-    def _manage_positions(self, dated_bar, ops, source, budgeted, *, facts=None):
+    def _manage_positions(self, dated_bar, ops, source, budgeted, *, facts=None, paper=None):
         s = self.state
         kept = []
         for pos in s["positions"]:
@@ -450,37 +524,62 @@ class SimEngine:
                 continue
             # v6.0：出场判定统一调用 exit_engine.evaluate_day（与 journal/回测同一套
             # 规则语义，含 ATR 档位化时间止损）；卖出按净价（v6.3 ADV 分档摩擦）。
-            from .exit_engine import evaluate_day
+            from .exit_engine import evaluate_day, swing_day
             # 新持仓只按不同的真实日 K 累计，周末/陈旧行情重跑不增加持仓日数。
             # 旧台账首次迁移保留已有记账日计数，此后同样按实际 K 线推进。
             days = (pos["bars_held"] + 1 if "bars_held" in pos else
                     _trading_days(pos["entry_date"], bar_date, s["equity_curve"]))
-            act = evaluate_day(bar.open, bar.high, bar.low, bar.close,
-                               pos["entry_price"], pos["stop"], days,
-                               time_stop=pos.get("time_stop_days") or TIME_STOP_DAYS)
+            swing = pos.get("swing_policy") is not None
+            if swing:
+                from .paper_ledger import required_sessions
+                from .short_swing import SWING_POLICY
+                if pos["swing_policy"] != SWING_POLICY:
+                    raise ValueError("Unknown swing position version")
+                days = 1 + sum(1 for _ in required_sessions(date.fromisoformat(pos["entry_date"]),
+                                                            date.fromisoformat(bar_date)))
+                act = swing_day(bar.open, bar.high, bar.low, bar.close, day=days,
+                                entry=pos["entry_price"], stop=pos["stop"],
+                                bps=pos["friction_bps"], risk=pos["risk_usd"] / pos["shares"],
+                                risk_exit=bool(pos.get("risk_exit_on") and pos["risk_exit_on"] <= bar_date))
+            else:
+                act = evaluate_day(bar.open, bar.high, bar.low, bar.close,
+                                   pos["entry_price"], pos["stop"], days,
+                                   time_stop=pos.get("time_stop_days") or TIME_STOP_DAYS)
             exit_price, reason = None, ""
             if act.action == "exit":
                 exit_price, reason = act.exit_price, act.reason
             elif act.action == "protect":
-                pos["stop"] = pos["entry_price"]
+                pos["stop"] = act.next_stop if swing else pos["entry_price"]
                 if facts is not None:
                     facts.emit(pos.get("signal_id"), "protected", bar_date, reason="profit_protection", bar=bar)
-                ops.append(f"🛡️ {pos['ticker']} 浮盈达 2R，止损上移至成本线 {pos['stop']:.2f}")
+                detail = "下一交易日保护净 0.5R，止损" if swing else "止损上移至成本线"
+                ops.append(f"🛡️ {pos['ticker']} 浮盈达 2R，{detail} {pos['stop']:.2f}")
             if exit_price is not None:
                 # v6.3：卖出净价 = 毛价 × (1 − 单边摩擦)；出场 ADV 未知时沿用入场档位
                 exit_raw = exit_price
                 bps_out = (friction_bps(bar.adv) if bar.adv and bar.adv > 0
                            else float(pos.get("friction_bps") or friction_bps(0.0)))
-                exit_price = round(exit_raw * (1 - bps_out / 10_000), 4)
+                if swing:
+                    bps_out = pos["friction_bps"]
+                exit_price = exit_raw * (1 - bps_out / 10_000)
+                if not swing:
+                    exit_price = round(exit_price, 4)
                 proceeds = exit_price * pos["shares"]
-                pnl = round((exit_price - pos["entry_price"]) * pos["shares"], 2)
-                r_mult = round(pnl / max(pos["risk_usd"], 1e-9), 2)
+                pnl = (exit_price - pos["entry_price"]) * pos["shares"]
+                r_mult = pnl / pos["risk_usd"] if swing else round(
+                    round(pnl, 2) / max(pos["risk_usd"], 1e-9), 2)
                 # v6.3 三栏台账：毛收益 / 摩擦成本 / 净收益（恒等式 毛−摩擦=净）
                 entry_raw = float(pos.get("entry_raw") or pos["entry_price"])
-                gross_pnl = round((exit_raw - entry_raw) * pos["shares"], 2)
-                friction = max(0.0, round(gross_pnl - pnl, 2))   # 摩擦永不为负
-                gross_r = round(gross_pnl / max(pos["risk_usd"], 1e-9), 2)
-                s["cash"] = round(s["cash"] + proceeds, 2)
+                gross_pnl = (exit_raw - entry_raw) * pos["shares"]
+                if swing:
+                    friction = max(0.0, gross_pnl - pnl)
+                    gross_r = gross_pnl / pos["risk_usd"]
+                    s["cash"] += proceeds
+                else:
+                    gross_pnl, pnl = round(gross_pnl, 2), round(pnl, 2)
+                    friction = max(0.0, round(gross_pnl - pnl, 2))
+                    gross_r = round(gross_pnl / max(pos["risk_usd"], 1e-9), 2)
+                    s["cash"] = round(s["cash"] + proceeds, 2)
                 closed = {
                     "ticker": pos["ticker"], "entry_date": pos["entry_date"],
                     "exit_date": bar_date, "entry": pos["entry_price"],
@@ -489,6 +588,8 @@ class SimEngine:
                     "days": days,
                     "gross_pnl": gross_pnl, "gross_r": gross_r,
                     "friction_cost": friction, "net_r": r_mult,
+                    **({"swing_policy": pos["swing_policy"], "risk_usd": pos["risk_usd"],
+                        "initial_stop": pos["initial_stop"]} if swing else {}),
                     "source": pos.get("source", "legacy") if facts is not None else source,
                     **({"signal_id": pos["signal_id"]} if facts is not None and "signal_id" in pos else {}),
                     **({"entry_raw": entry_raw, "exit_raw": exit_raw,
@@ -498,9 +599,27 @@ class SimEngine:
                 s["closed"].append(closed)
                 if facts is not None:
                     facts.emit(pos.get("signal_id"), "closed", bar_date, reason=reason, bar=bar, close=closed)
+                if swing:
+                    outcome = "盈" if pnl > 0 else "亏" if pnl < 0 else "平"
+                    display = f"{outcome} ${abs(pnl):,.2f}，{r_mult:.3f}R"
+                else:
+                    display = f"{'盈' if pnl >= 0 else '亏'} ${abs(pnl):,.0f}，{r_mult}R"
                 ops.append(f"🔴 卖出 {pos['ticker']} {pos['shares']} 股 @ {exit_price:.2f}"
-                           f"（{reason}，{'盈' if pnl >= 0 else '亏'} ${abs(pnl):,.0f}，{r_mult}R）")
+                           f"（{reason}，{display}）")
             else:
+                if swing and days == 3 and facts is not None:
+                    sector = pos["sector"]
+                    start = paper.opening(sector, date.fromisoformat(pos["entry_date"])) if sector else None
+                    benchmark = paper.completed(sector, date.fromisoformat(bar_date)) if start else None
+                    pnl_ps = bar.close * (1 - pos["friction_bps"] / 10_000) - pos["entry_price"]
+                    review = {"net_r": pnl_ps * pos["shares"] / pos["risk_usd"],
+                              "sector": sector,
+                              "excess_return": (bar.close / pos["entry_raw"] -
+                                                benchmark[0].close / start[0].open)
+                              if benchmark else None,
+                              "above_key": bar.close > pos["entry_budget"]["entry_setup"]["key_level"]}
+                    facts.emit(pos["signal_id"], "d3_review", bar_date, bar=bar, review=review)
+                    ops.append(f"🔎 {pos['ticker']} D3 收盘净浮盈 {review['net_r']:.3f}R，保留 D5 退出")
                 pos["peak_price"] = max(pos["peak_price"], bar.high)
                 pos.update(last_bar_date=bar_date, bars_held=days, last_price=bar.close)
                 kept.append(pos)

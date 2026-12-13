@@ -1,4 +1,4 @@
-"""统一出场引擎（v6.0）— 一个实现，三处消费。
+"""纸面退出。新版短线统一用 swing_day，旧账保留原有版本的判定。
 
 背景（架构债）：同一条出场纪律——次日开盘入场 / 止损优先（跳空按开盘价）/
 浮盈≥2R 止损上移 +0.5R / 时间止损收盘离场——曾在 journal.py、simulator.py、
@@ -51,13 +51,17 @@ def cost_adj_sell(price: float, cost_bps: float | None = None) -> float:
 def simulate_trade(o, h, l, c, entry_i: int, stop0: float,
                    time_stop: int | None = None,
                    protect_r: float | None = None,
-                   cost_bps: float | None = None) -> ExitResult | None:
+                   cost_bps: float | None = None, *,
+                   swing: bool = False, extension_d4: bool = False,
+                   risk_exit_i: int | None = None) -> ExitResult | None:
     """从 entry_i（开盘入场 bar）仿真到止损/保护/时间止损。
 
     o/h/l/c：等长数值序列（numpy 或 list），entry_i 起为持仓期。
     返回 ExitResult；开盘即破止损返回 void=True 的结果；无法入场返回 None。
     R 与价格均为【含交易成本净口径】（v6.0）。
     """
+    if swing:
+        return _swing_trade(o, h, l, c, entry_i, stop0, cost_bps, extension_d4, risk_exit_i)
     time_stop = time_stop or config.TIME_STOP_DAYS[1]
     protect_r = protect_r if protect_r is not None else config.PROFIT_PROTECT_R
     n = len(c)
@@ -111,6 +115,75 @@ class DayAction:
     action: str                 # "hold" / "exit" / "protect"
     exit_price: float = 0.0
     reason: str = ""
+    next_stop: float | None = None
+    deadline: int | None = None
+
+
+def swing_day(opening: float, high: float, low: float, close: float, *,
+              entry: float, stop: float, risk: float, bps: float, day: int,
+              deadline: int = 5, extension_d4: bool = False,
+              risk_exit: bool = False) -> DayAction:
+    """One completed long-only session. Entry and risk are frozen NET amounts.
+
+    Only the previously active stop can be filled. A D4 extension is solely
+    for a separate comparison with contemporaneous sector, event and risk
+    approval. Daily production positions always use the five-session policy.
+    """
+    if (type(day) is not int or day < 1 or deadline not in (5, 15)
+            or not all(math.isfinite(x) and x > 0 for x in
+                       (entry, stop, risk, opening, high, low, close))
+            or not 0 <= bps < 10_000
+            or not low <= min(opening, close) <= max(opening, close) <= high):
+        raise ValueError("Invalid short swing session or position")
+    if opening <= stop:
+        return DayAction("exit", opening, "跳空低开触发止损" if opening < stop else "触及止损离场")
+    if risk_exit:
+        return DayAction("exit", opening, "风险事件退出")
+    if day > deadline:
+        return DayAction("exit", opening, "到期缺行情后首次可成交开盘退出")
+    if low <= stop:
+        reason = "保护性止盈" if cost_adj_sell(stop, bps) > entry else "触及止损离场"
+        return DayAction("exit", stop, reason)
+    if day == deadline:
+        return DayAction("exit", close, f"D{deadline} 预定收盘退出")
+    next_stop = stop
+    if day == 4 and extension_d4 and cost_adj_sell(close, bps) >= entry + risk:
+        deadline = 15
+        next_stop = max(stop, entry / (1 - bps / 10_000))
+    if cost_adj_sell(high, bps) >= entry + config.PROFIT_PROTECT_R * risk:
+        next_stop = max(next_stop, (entry + 0.5 * risk) / (1 - bps / 10_000))
+    return DayAction("protect" if next_stop > stop else "hold",
+                     next_stop=next_stop, deadline=deadline)
+
+
+def _swing_trade(o, h, l, c, entry_i, stop, bps, extension_d4, risk_exit_i):
+    """Run the same transition on pre-aligned cash-session arrays."""
+    if not (len(o) == len(h) == len(l) == len(c)) or entry_i < 0:
+        raise ValueError("Unaligned short swing session series")
+    if entry_i >= len(c) or not math.isfinite(o[entry_i]) or o[entry_i] <= 0:
+        return None
+    if o[entry_i] <= stop:
+        return ExitResult(entry_i, float(o[entry_i]), 0, "开盘即破止损位，信号作废", False, True)
+    if bps is None:
+        raise ValueError("Short swing simulation requires signal-time costs")
+    entry = cost_adj_buy(float(o[entry_i]), bps)
+    risk = entry - cost_adj_sell(stop, bps)
+    protected, deadline, mark = False, 5, entry
+    for j in range(entry_i, len(c)):
+        bar = [float(values[j]) for values in (o, h, l, c)]
+        if not all(math.isfinite(value) and value > 0 for value in bar):
+            continue  # No fictitious fill. Exit on resumption if past the deadline.
+        action = swing_day(*bar, entry=entry, stop=stop, risk=risk, bps=bps,
+                           day=j - entry_i + 1, deadline=deadline,
+                           extension_d4=extension_d4,
+                           risk_exit=risk_exit_i is not None and j >= risk_exit_i)
+        if action.action == "exit":
+            net = cost_adj_sell(action.exit_price, bps)
+            return ExitResult(j, net, (net - entry) / risk, action.reason, protected)
+        protected |= action.action == "protect"
+        stop, deadline = action.next_stop, action.deadline
+        mark = cost_adj_sell(bar[3], bps)
+    return ExitResult(-1, mark, (mark - entry) / risk, "待结算", protected)
 
 
 def evaluate_day(bar_open: float, bar_high: float, bar_low: float, bar_close: float,

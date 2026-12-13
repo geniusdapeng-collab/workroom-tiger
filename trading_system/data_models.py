@@ -38,7 +38,7 @@ class SectorScore:
     etf: str
     shs: float
     factors: dict[str, float] = field(default_factory=dict)   # macro/flow/narr/micro
-    breadth: float = float("nan")
+    breadth: Optional[float] = float("nan")
     rs_slope_q: float = float("nan")
     r20: float = float("nan")
     in_main_pool: bool = False
