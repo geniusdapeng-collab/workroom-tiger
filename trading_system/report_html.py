@@ -269,38 +269,60 @@ def _bar_row(label: str, value: float, vmax: float = 10.0, color: str = GOLD,
             f'<div class="bar-val">{value}{extra}</div></div>')
 
 
-def _transmission_svg(sig: dict) -> str:
-    """子链传导图：三环节节点 + 箭头（粗细=传导强度），领涨环节金色高亮。"""
-    links = ["upstream", "midstream", "downstream"]
-    zh = {"upstream": "上游", "midstream": "中游", "downstream": "下游"}
+def _transmission_map(sig: dict) -> str:
+    """只画相邻环节的实测传导。缺值与 0 分弱传导必须可区分。"""
+    graph = sig.get("transmission")
     lead = sig.get("leading_link")
-    trans = sig.get("transmission") or {}
-    w, h = 300, 64
-    xs = {"upstream": 52, "midstream": 150, "downstream": 248}
-    parts = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}">']
-    parts.append(f'<defs><marker id="ah" markerWidth="7" markerHeight="7" refX="6" refY="3" '
-                 f'orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="{MUTED}"/></marker></defs>')
-    for a, tg in trans.items():
-        for b, strength in tg.items():
-            if a in xs and b in xs:
-                sw = 1 + 3.5 * float(strength)
-                op = 0.35 + 0.65 * float(strength)
-                parts.append(f'<line x1="{xs[a] + 34}" y1="{h / 2}" x2="{xs[b] - 38}" y2="{h / 2}" '
-                             f'stroke="{GOLD}" stroke-width="{sw:.1f}" opacity="{op:.2f}" '
-                             f'marker-end="url(#ah)"/>')
-                mx = (xs[a] + xs[b]) / 2
-                lvl = "强" if strength >= 0.66 else ("中" if strength >= 0.33 else "弱")
-                parts.append(f'<text x="{mx}" y="{h / 2 - 8}" fill="{MUTED}" font-size="10" '
-                             f'text-anchor="middle">传导{lvl}</text>')
-    for lk in links:
-        hot = (lk == lead)
-        fill = "#e9f7c0" if hot else CARD
-        stroke = GOLD if hot else BORDER
-        parts.append(f'<rect x="{xs[lk] - 36}" y="{h / 2 - 16}" width="72" height="32" rx="7" '
-                     f'fill="{fill}" stroke="{stroke}" stroke-width="1.4"/>')
-        parts.append(f'<text x="{xs[lk]}" y="{h / 2 + 4}" fill="{FG}" font-size="12" '
-                     f'text-anchor="middle">{zh[lk]}{"★" if hot else ""}</text>')
-    parts.append("</svg>")
+    parts = ['<div class="tc-map" role="group" aria-label="产业链传导">']
+    previous = None
+    for link, label in _LINK_ZH.items():
+        if previous:
+            edges = graph.get(previous) if isinstance(graph, dict) else None
+            value = _number(edges.get(link)) if isinstance(edges, dict) else None
+            if value is None or not 0 <= value <= 1:
+                grade, text = "absent", "未给出"
+            elif value >= 0.66:
+                grade, text = "strong", "传导强"
+            elif value >= 0.33:
+                grade, text = "middle", "传导中"
+            else:
+                grade, text = "weak", "传导弱"
+            parts.append(f'<span class="tc-route tc-{grade}"><span>{text}</span>'
+                         '<i aria-hidden="true"></i></span>')
+        if lead == link:
+            parts.append(f'<span class="tc-stage tc-lead">{label}<small>领涨</small></span>')
+        else:
+            parts.append(f'<span class="tc-stage">{label}</span>')
+        previous = link
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _tech_signal_card(signal: dict) -> str:
+    """分开呈现景气、风险、传导和原始依据，缺证据提示始终可见。"""
+    prosperity = signal["prosperity"]
+    trend = _prosperity_label(prosperity)
+    risk, _ = _risk_label(signal.get("risk_level"))
+    risk_style = {"高": "tc-high", "中": "tc-mid", "低": "tc-low"}.get(risk, "")
+    support = signal.get("bonus_hint", 1.0)
+    effect = ("对板块评分构成支撑" if support > 1.02 else
+              "对板块评分构成拖累" if support < 0.98 else "对板块评分影响中性")
+    lead = _LINK_ZH.get(signal.get("leading_link"))
+    parts = ['<div class="tc-card">',
+             f'<div class="tc-title"><b>{_esc(_chain_zh(signal["chain_id"]))}</b>'
+             f'<span>{trend}</span></div>',
+             _bar_row("景气度", prosperity, 10.0, "#086b67", extra=f"｜{trend}"),
+             f'<div class="tc-brief"><span>赛道风险：<b class="{risk_style}">{risk}</b></span>'
+             f'<span>{effect}</span>']
+    if lead:
+        parts.append(f'<span>当前领涨环节：{lead}</span>')
+    parts.extend(["</div>", _transmission_map(signal)])
+    for evidence in signal.get("evidence", [])[:3]:
+        parts.append(f'<div class="tc-note">· {_esc(_evidence_zh(evidence))}</div>')
+    if signal.get("degraded_components"):
+        parts.append('<div class="tc-warning">本轮 AI 语义辅助分析不可用，'
+                     '缺少风险证据时不能推定安全。</div>')
+    parts.append("</div>")
     return "".join(parts)
 
 
@@ -1666,12 +1688,12 @@ def _stock_deep_annex(r: "PipelineResult", pick) -> str:
         pros = tech_hit.get("prosperity")
         risk_txt, risk_color = _risk_label(tech_hit.get("risk_level"))
         P.append("<h4 style='margin:14px 0 6px;color:#5b8c00;font-size:13px'>"
-                 f"科技赛道联动（{_chain_zh(tech_hit['chain_id'])}）</h4>")
+                 f"科技赛道联动（{_esc(_chain_zh(tech_hit['chain_id']))}）</h4>")
         P.append(f"<div class='sub'>赛道景气 {_prosperity_label(pros)} ｜ 赛道风险 "
                  f"<b style='color:{risk_color}'>{risk_txt}</b>"
                  f"{' ｜ 当前领涨环节：' + _LINK_ZH[tech_hit['leading_link']] if tech_hit.get('leading_link') in _LINK_ZH else ''}"
                  "——赛道景气会为该方向个股评分提供额外支撑。</div>")
-        P.append(_transmission_svg(tech_hit))
+        P.append(_transmission_map(tech_hit))
     P.append("</div>")
     return "".join(P)
 
@@ -2358,6 +2380,154 @@ def _scrollable_tables(markup: str) -> str:
     )
 
 
+_CHAIN_CSS = """
+/* Shared by the historical report projection and standalone report_html.py. */
+.tc-board {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  counter-reset: tc-rank;
+}
+.tc-card {
+  display: flex;
+  flex-direction: column;
+  counter-increment: tc-rank;
+  min-width: 0;
+  padding: clamp(16px, 2vw, 25px);
+  overflow-wrap: anywhere;
+  color: #102838;
+  background: #fff;
+  border: 1px solid #d7dfdf;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px #10283806;
+  font-variant-numeric: tabular-nums;
+}
+.tc-title, .tc-brief {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.tc-title::before {
+  content: counter(tc-rank, decimal-leading-zero);
+  font: 600 14px/1.4 ui-monospace, monospace;
+  color: #885620;
+  border-right: 1px solid #dcccb3;
+  padding-right: 12px;
+}
+.tc-title > b { font-size: 18px; line-height: 1.45; }
+.tc-title > span {
+  margin-left: auto;
+  color: #294859;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.6;
+  padding: 2px 10px;
+  border-radius: 5px;
+  background: #eef3f5;
+}
+.tc-card > .bar-row {
+  display: grid;
+  grid-template-columns: auto minmax(12px, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  margin: 12px 0 10px;
+}
+.tc-card .bar-label, .tc-card .bar-val { width: auto; max-width: none; color: #425968; font-size: 13px; }
+.tc-card .bar-val { color: #102838; font-weight: 600; }
+.tc-card .bar-track { height: 6px; border: 0; background: #e5edec; }
+.tc-card .bar-fill { background: #086b67 !important; }
+.tc-brief { color: #425968; font-size: 13px; line-height: 1.65; gap: 4px 16px; }
+.tc-brief > span { max-width: 100%; }
+.tc-brief b { font-weight: 700; color: #425968; }
+.tc-brief .tc-high { color: #a3312e; }
+.tc-brief .tc-mid { color: #855015; }
+.tc-brief .tc-low { color: #086b67; }
+.tc-map {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .9fr) minmax(0, 1fr) minmax(0, .9fr) minmax(0, 1fr);
+  align-items: stretch;
+  gap: clamp(4px, .7vw, 10px);
+  margin: 18px 0;
+  text-align: center;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  color: #102838;
+}
+.tc-stage, .tc-route {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.tc-stage {
+  min-height: 60px;
+  padding: 6px 2px;
+  border: 1px solid #d5dfe2;
+  border-radius: 9px;
+  background: #f1f5f6;
+  font-size: 15px;
+  font-weight: 650;
+}
+.tc-stage.tc-lead { background: #102838; color: #fff; border-color: #102838; }
+.tc-lead > small { font-size: 12px; color: #f5ce91; letter-spacing: .06em; }
+.tc-route { color: #506473; font-size: 13px; font-weight: 600; gap: 8px; }
+.tc-route > i {
+  display: block;
+  width: 88%;
+  border-top: 1px solid currentColor;
+  position: relative;
+}
+.tc-route > i::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  top: -4px;
+  right: 0;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.tc-middle { color: #166965; }
+.tc-middle > i { border-width: 2px; }
+.tc-strong { color: #005a55; font-weight: 750; }
+.tc-strong > i { border-width: 3px; }
+.tc-strong > i::after { top: -5px; border-width: 2px 2px 0 0; }
+.tc-absent { color: #596976; font-weight: 400; }
+.tc-absent > i { width: 55%; border-top: 1px dashed #a2afb7; }
+.tc-absent > i::after { content: none; }
+.tc-note, .tc-warning { font-size: 13px; line-height: 1.75; color: #425968; }
+.tc-map + .tc-note { padding-top: 12px; border-top: 1px solid #e2e8e9; }
+.tc-note + .tc-note { margin-top: 4px; }
+.tc-note:has(+ .tc-warning) { margin-bottom: 12px; }
+.tc-warning {
+  margin-top: auto;
+  padding: 8px 12px;
+  border-left: 2px solid #b78144;
+  background: #faf6ed;
+  color: #724916;
+}
+@media (max-width: 880px) {
+  .tc-board { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+}
+@media (max-width: 400px) {
+  .tc-card { padding: 14px 12px; }
+  .tc-title { gap: 6px 8px; }
+  .tc-title::before { padding-right: 8px; }
+  .tc-title > b { font-size: 16px; }
+  .tc-map { gap: 4px; }
+  .tc-stage { font-size: 14px; }
+  .tc-route { font-size: 12px; }
+}
+@media print {
+  .tc-card { break-inside: avoid; box-shadow: none; }
+  .tc-stage.tc-lead, .tc-lead > small { color: #102838; background: white; }
+}
+"""
+
 _CSS = f"""
 * {{ box-sizing: border-box; }}
 body {{ margin:0; background:{BG}; color:{FG};
@@ -2524,7 +2694,7 @@ pre.card-block {{ background:#e6eecd; border:1px solid {BORDER}; border-radius:1
   .table-scroll table {{ min-width:480px; }}
   .lifecycle-steps {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px 8px; }}
 }}
-"""
+""" + _CHAIN_CSS
 
 _TAB_JS = """
 function countUp(id){
@@ -2786,8 +2956,10 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
     # ---- 四行看板 ----
     ss = raw.get("scan_stats", {})
     tech = raw.get("tech_signals", [])
-    top_tech = max((s for s in tech if s.get("prosperity") is not None),
-                   key=lambda s: s["prosperity"], default=None)
+    ranked = sorted((s for s in tech if _number(s.get("prosperity")) is not None),
+                    key=lambda s: s["prosperity"], reverse=True)
+    top_tech = ranked[0] if ranked else None
+    tech_caption = f"在有景气读数的 {len(ranked)} 条赛道中居首" if ranked else "暂无可用景气读数"
     P.append("<div class='grid g4'>"
              f"<div class='card'><div class='sub'>市场环境综合</div>"
              f"<div class='kpi'>{mrs.mrs_star if mrs else '—'}</div>"
@@ -2796,9 +2968,9 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
              f"<div class='kpi'>{' '.join(_ETF_ZH.get(s.etf, s.etf) for s in r.sectors if s.in_main_pool) or '—'}</div>"
              f"<div class='sub'>{' '.join(_ETF_ZH.get(s.etf, s.etf) for s in r.sectors if s.in_sub_pool)}</div></div>"
              f"<div class='card'><div class='sub'>最热科技赛道</div>"
-             f"<div class='kpi'>{_chain_zh(top_tech['chain_id']) if top_tech else '—'}"
+             f"<div class='kpi'>{_esc(_chain_zh(top_tech['chain_id'])) if top_tech else '—'}"
              f" <span class='sub'>{_prosperity_label(top_tech['prosperity']) if top_tech else ''}</span></div>"
-             f"<div class='sub'>六条科技赛道中景气居首</div></div>"
+             f"<div class='sub'>{tech_caption}</div></div>"
              f"<div class='card'><div class='sub'>今日放行</div>"
              f"<div class='kpi'>{len(r.picks)} 只</div>"
              f"<div class='sub'>{' '.join(p.ticker for p in r.picks) or '无新放行信号'}</div>"
@@ -2987,47 +3159,23 @@ def render_html(r: PipelineResult, journal_stats: dict | None = None,
 
     # ---- 科技赛道景气扫描 ----
     if tech:
-        ranked = sorted([s for s in tech if s.get("prosperity") is not None],
-                        key=lambda s: s["prosperity"], reverse=True)
         P.append("<h2>四、科技赛道景气扫描</h2>")
-        lead = ranked[0] if ranked else None
+        lead = top_tech
         if lead:
             lead_art = _theme_art_html(lead["chain_id"], width=110)
             P.append(f"<div class='card' style='margin-bottom:12px;border-color:{GOLD}66;"
                      f"display:flex;gap:16px;align-items:center;flex-wrap:wrap'>"
                      f"<div style='flex:1;min-width:min(260px,100%)'>"
-                     f"<b>一句话结论：</b>六条科技赛道中，"
-                     f"<b style='color:{GOLD}'>{_chain_zh(lead['chain_id'])}</b>"
+                     f"<b>一句话结论：</b>本期有 {len(ranked)} 条科技赛道可排名，"
+                     f"<b style='color:{GOLD}'>{_esc(_chain_zh(lead['chain_id']))}</b>"
                      f"当前景气居首（{_prosperity_label(lead['prosperity'])}），"
                      "景气排名不代表已通过风险检查。</div>"
                      f"{lead_art}</div>")
-        P.append("<div class='grid g2'>")
-        for s in ranked:
-            pros = s.get("prosperity")
-            risk_txt, risk_color = _risk_label(s.get("risk_level"))
-            support = s.get("bonus_hint", 1.0)
-            tag = ("对板块评分构成支撑" if support > 1.02 else
-                   "对板块评分构成拖累" if support < 0.98 else "对板块评分影响中性")
-            lead_link = _LINK_ZH.get(s.get("leading_link"), "")
-            P.append("<div class='card'>"
-                     f"<div style='display:flex;justify-content:space-between;align-items:baseline'>"
-                     f"<b style='font-size:15px'>{_chain_zh(s['chain_id'])}</b>"
-                     f"<span class='tag' style='color:{GOLD};border-color:{GOLD}55'>"
-                     f"{_prosperity_label(pros)}</span></div>")
-            if pros is not None:
-                P.append(_bar_row("景气度", pros, 10.0, GOLD,
-                                  extra=f"｜{_prosperity_label(pros)}"))
-            P.append(f"<div class='sub' style='margin:4px 0'>赛道风险："
-                     f"<b style='color:{risk_color}'>{risk_txt}</b>"
-                     f" ｜ {tag}{' ｜ 当前领涨环节：' + lead_link if lead_link else ''}</div>")
-            P.append(_transmission_svg(s))
-            for e in s.get("evidence", [])[:3]:
-                P.append(f"<div class='sub'>· {_esc(_evidence_zh(e))}</div>")
-            if s.get("degraded_components"):
-                P.append("<div class='sub' style='margin-top:4px'>本轮 AI 语义辅助分析不可用，"
-                         "缺少风险证据时不能推定安全。</div>")
+            P.append('<div class="tc-board">')
+            P.extend(_tech_signal_card(signal) for signal in ranked)
             P.append("</div>")
-        P.append("</div>")
+        else:
+            P.append("<div class='card'>本期缺少可排序的科技赛道景气读数。</div>")
         alerts = [a for s in tech for a in s.get("alerts", [])]
         if alerts:
             P.append("<h2>风险预警</h2>")

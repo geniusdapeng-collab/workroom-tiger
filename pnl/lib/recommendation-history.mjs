@@ -39,13 +39,28 @@ function cutoff(now) {
   return Number(parts.hour) >= 16 ? today : new Date(Date.parse(today + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
 }
 
+// Selections are events, not bars. Legacy v2 can have a different
+// last trading session per stock. Keep each group and its observed prices
+// when upgrading a cache created before the per-run index existed.
 export function recordSelections(history, records) {
   for (const record of records) {
-    const day = record.dataAsOf;
-    if (![2, 3].includes(record.schemaVersion) || record.status !== 'completed' || !calendarDay.test(day)
-        || history.cohorts[day] || !Array.isArray(record.executionDecisions)) continue;
-    const symbols = record.executionDecisions.map(d => d.symbol).filter(symbol => ticker.test(symbol));
-    history.cohorts[day] = { runId: record.runId, stocks: Object.fromEntries(symbols.map(s => [s, {}])) };
+    if (![2, 3].includes(record.schemaVersion) || record.status !== 'completed'
+        || !Array.isArray(record.executionDecisions)) continue;
+    const bySession = new Map();
+    for (const pick of record.executionDecisions) {
+      const day = pick.market_evidence?.[0]?.as_of ?? record.dataAsOf;
+      if (!calendarDay.test(day) || !ticker.test(pick.symbol)) continue;
+      if (!bySession.has(day)) bySession.set(day, new Set());
+      bySession.get(day).add(pick.symbol);
+    }
+    for (const [day, picks] of bySession) {
+      const group = history.cohorts[day] ??= { runId: record.runId, stocks: {} };
+      group.selections ??= {};
+      Object.defineProperty(group.selections, record.runId, {
+        value: [...picks], enumerable: true, writable: true, configurable: true,
+      });
+      for (const symbol of picks) group.stocks[symbol] ??= {};
+    }
   }
 }
 
@@ -53,21 +68,36 @@ export async function refreshHistory(history, records, getBars = loadBars, now =
   recordSelections(history, records);
   if (!Object.keys(history.cohorts).length) return;
   const end = cutoff(now);
-  const sessions = Object.keys(await getBars('SPY')).filter(d => d <= end).sort();
+  const cached = new Map();
+  function quotes(symbol) {
+    if (!cached.has(symbol)) cached.set(symbol, getBars(symbol));
+    return cached.get(symbol);
+  }
+  const sessions = Object.keys(await quotes('SPY')).filter(d => d <= end).sort();
   if (!sessions.length) throw new Error('No completed benchmark sessions');
+  if (history.asOf && history.asOf > sessions.at(-1)) throw new Error('Benchmark data regressed');
   history.asOf = sessions.at(-1);
+  // The exchange proxy supplies the only dates used to space points.
+  // A missing stock bar on a known session leaves a gap in the line.
+  history.sessions = [...new Set([...(history.sessions || []), ...sessions])].sort();
+  const series = history.series ??= {};
   const wanted = new Map();
   for (const [day, cohort] of Object.entries(history.cohorts)) {
-    if (!sessions.includes(day)) continue;
-    const forward = sessions.filter(d => d >= day).slice(0, 6);
+    const following = sessions.filter(d => d >= day);
+    const forward = [...new Set([...(cohort.forward || []), ...following])].sort().slice(0, 6);
     const backward = sessions.filter(d => d <= day).slice(-6);
     cohort.forward = forward;
-    cohort.backward = backward;
+    cohort.backward = [...new Set([...(cohort.backward || []), ...backward])].sort().slice(-6);
     for (const [symbol, observed] of Object.entries(cohort.stocks)) {
-      const needed = [...new Set([...forward, ...backward])].filter(d => !Object.hasOwn(observed, d));
-      if (!needed.length) continue;
-      if (!wanted.has(symbol)) wanted.set(symbol, []);
-      wanted.get(symbol).push({ observed, needed });
+      const prices = series[symbol] ??= {};
+      const chartDays = [...new Set([...cohort.backward, ...cohort.forward])];
+      const missing = following.some(d => !Object.hasOwn(prices, d))
+        || chartDays.some(d => !Object.hasOwn(observed, d));
+      if (!missing) continue;
+      if (!wanted.has(symbol)) wanted.set(symbol, {start: day, charts: []});
+      const target = wanted.get(symbol);
+      if (day < target.start) target.start = day;
+      target.charts.push({observed, chartDays});
     }
   }
   const pending = [...wanted.entries()];
@@ -75,10 +105,16 @@ export async function refreshHistory(history, records, getBars = loadBars, now =
     while (pending.length) {
       const [symbol, groups] = pending.shift();
       try {
-        const bars = await getBars(symbol);
-        for (const { needed, observed } of groups) {
-          // Refresh the entire observed segment on the same adjustment basis when extending it.
-          for (const day of new Set([...Object.keys(observed), ...needed])) if (Number.isFinite(bars[day]) && bars[day] > 0) observed[day] = bars[day];
+        const observations = await quotes(symbol);
+        const bars = Object.fromEntries(Object.entries(observations).map(([date, row]) => [date, row?.close ?? row]));
+        const prices = series[symbol];
+        for (const day of sessions) {
+          if ((day >= groups.start || Object.hasOwn(prices, day)) && Number.isFinite(bars[day]) && bars[day] > 0) {
+            prices[day] = bars[day];
+          }
+        }
+        for (const {observed, chartDays} of groups.charts) {
+          for (const day of chartDays) if (Number.isFinite(bars[day]) && bars[day] > 0) observed[day] = bars[day];
         }
       } catch (error) {
         console.warn(JSON.stringify({ event: 'selection_quotes_pending', symbol, reason: error.name }));

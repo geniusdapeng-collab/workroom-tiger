@@ -418,3 +418,47 @@ test('the method panel and no-script fallback offer the same current whitepaper 
     }
   }
 });
+
+test('the edition leads with paper decisions, separates both dates, and retracts on failed refresh', async t => {
+  const { data } = await api(t, { records: 1, research: true });
+  const view = await page(data, { width: 390 });
+  const heading = view.byId('legacy-decision');
+  const dates = view.byId('hero-edition-date');
+  assert.equal(heading.closest('h1').id, 'hero-title');
+  assert.equal(heading.closest('[hidden]'), null);
+  assert.equal(heading.closest('details'), null);
+  assert.match(heading.textContent, /买入 1 · 观察 1/);
+  assert.equal(dates.closest('[hidden]'), null);
+  assert.equal(dates.closest('details'), null);
+  assert.deepEqual(dates.querySelectorAll('span').map(span => span.textContent.trim()),
+    ['报告日期（北京） 2026-01-04', '·', '美股收盘 2026-01-02']);
+  assert.equal(view.byId('research-metrics').closest('details').id, 'verification');
+  assert.equal(view.byId('verification').hasAttribute('open'), false);
+  assert.equal(view.document.querySelector('.paper-shortcut').href, '#whitepaper');
+  assert.match(view.byId('research').textContent, /纸面计划，不代表实际成交/);
+  assert.equal(view.all('link[rel="stylesheet"]').at(-1).href, '/stock-paths.css');
+  const identifiers = view.all('[id]').map(node => node.id);
+  assert.equal(new Set(identifiers).size, identifiers.length);
+  await view.reload(new Error('offline during refresh'));
+  assert.equal(dates.hidden, true);
+  assert.equal(dates.textContent, '');
+  assert.doesNotMatch(heading.textContent, /买入|观察/);
+  assert.match(heading.textContent, /暂未取得/);
+  await view.reload(data);
+  assert.equal(dates.hidden, false);
+  assert.match(heading.textContent, /买入 1 · 观察 1/);
+});
+
+test('legacy edition uses stock closes independently of the research data timestamp', async t => {
+  const { data } = await api(t, { records: 1, research: true });
+  const record = data.research.latest;
+  record.dataAsOf = '2026-01-03T01:00:00Z';
+  const view = await page(data);
+  assert.match(view.byId('hero-edition-date').textContent, /美股收盘 2026-01-02/);
+  const quote = record.executionDecisions[1].market_evidence[0];
+  quote.as_of = '2025-12-31';
+  quote.id = quote.id.replace('_20260102_', '_20251231_');
+  const mixed = await page(data);
+  assert.match(mixed.byId('hero-edition-date').textContent, /收盘日见各股/);
+  assert.doesNotMatch(mixed.byId('hero-edition-date').textContent, /2026-01-03/);
+});

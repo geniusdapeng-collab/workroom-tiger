@@ -7,11 +7,11 @@ import { isCliEntry } from './lib/cli.mjs';
 import { Ledger, ResearchLedger } from './lib/ledger.mjs';
 import { PnlError, validKey } from './lib/schema.mjs';
 import { openHistory } from './lib/recommendation-history.mjs';
-import { dashboard, publicRecord } from './lib/projection.mjs';
+import { dashboard, publicRecord, selectionHistory } from './lib/projection.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MAX_BODY = 1_048_576;
-const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8', '.pdf': 'application/pdf' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8', '.pdf': 'application/pdf' };
 const TOKEN_HASH = token => createHash('sha256').update(token).digest();
 function headers(response) {
   response.setHeader('X-Content-Type-Options', 'nosniff'); response.setHeader('Referrer-Policy', 'no-referrer');
@@ -84,7 +84,9 @@ export async function createPnlServer({ dataDir = process.env.TIGER_PNL_DATA_DIR
       if (pathname === '/api/public/dashboard') {
         if (request.method !== 'GET') throw new PnlError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
         const data = dashboard(ledger.entries, new Date().toISOString(), researchLedger.entries);
-        if (stockHistory.current.asOf) data.recommendationHistory = stockHistory.current;
+        if (stockHistory.current.asOf || researchLedger.entries.length) {
+          data.recommendationHistory = selectionHistory(stockHistory.current, researchLedger.entries);
+        }
         json(response, 200, data); return;
       }
       if (pathname === '/api/public/records') {

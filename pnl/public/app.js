@@ -254,7 +254,7 @@
     bar.replaceChildren(svg);
     bar.setAttribute("aria-label", `股票持仓 ${percent(stockWeight * 100)}，现金 ${percent(cashWeight * 100)}`);
     let offset = 0;
-    for (const [weight, color] of [[stockWeight, "#9e8526"], [cashWeight, "#abb59d"]]) {
+    for (const [weight, color] of [[stockWeight, "#086b67"], [cashWeight, "#abc2c6"]]) {
       if (weight <= 0) continue;
       const segmentWidth = Math.max(0, Math.min(weight, 1)) * 1000;
       svg.append(svgElement("rect", { x: offset, y: 0, width: segmentWidth, height: 5, fill: color }));
@@ -278,7 +278,7 @@
       const weight = element("span", "weight-cell");
       const track = svgElement("svg", { class: "weight-track", viewBox: "0 0 42 3", preserveAspectRatio: "none" });
       track.setAttribute("aria-hidden", "true");
-      track.append(svgElement("rect", { width: Math.min(42, Math.max(0, item.weight * 42)), height: 3, fill: "#9e8526" }));
+      track.append(svgElement("rect", { width: Math.min(42, Math.max(0, item.weight * 42)), height: 3, fill: "#086b67" }));
       weight.append(track, document.createTextNode(percent(item.weight * 100)));
       weightCell.append(weight);
       row.append(asset, element("td", "numeric", number(item.quantity)), price, element("td", "numeric", money(item.marketValue)), weightCell, element("td", `numeric${item.unrealizedPnl > 0 ? " is-positive" : item.unrealizedPnl < 0 ? " is-negative" : ""}`, `${item.unrealizedPnl > 0 ? "+" : ""}${money(item.unrealizedPnl)}`));
@@ -340,7 +340,7 @@
     }
     proof.append(identity, facts);
     stamp.hidden = false;
-    stamp.replaceChildren(element("span", "", `研究生成 ${dateTime(research.asOf)}`), element("span", "", `行情截至 ${dateOnly(research.dataAsOf)} · 本轮扫描 ${number(research.universeSize)} 只标的`), element("span", "research-disclosure", "研究计算：paper 环境 · 真实执行与账户独立记账"));
+    stamp.replaceChildren(element("span", "", `研究生成 ${dateTime(research.asOf)}`), element("span", "", `美股收盘 ${closeLabel(research)} · 本轮扫描 ${number(research.universeSize)} 只标的`), element("span", "research-disclosure", "研究计算：paper 环境 · 真实执行与账户独立记账"));
     const summary = byId("instruction-summary");
     summary.hidden = false;
     summary.replaceChildren(element("p", "instruction-summary-label", allExpired ? "当时的总体指令" : "本轮总体指令"), element("p", "instruction-summary-text", research.summary));
@@ -399,12 +399,15 @@
       article.append(header, element("p", "instruction-headline", item.action_summary));
       if (expired) article.append(element("p", "instruction-expired-note", "已过明确有效期 · 等待新指令"));
 
+      const market = item.market_evidence[0];
+      if (window.tigerStockChart) {
+        const trend = window.tigerStockChart(dashboard?.recommendationHistory, market.as_of, item.symbol, false, research.runId);
+        article.append(trend);
+      }
       const reasons = element("div", "instruction-reasons");
       addInstructionReason(reasons, "为什么选它", item.why_this);
       addInstructionReason(reasons, "为什么现在", item.why_now);
       article.append(reasons);
-
-      const market = item.market_evidence[0];
       const provenance = element("div", "instruction-market-evidence");
       provenance.append(element("h5", "", "行情依据"), element("p", "instruction-market-facts", `${stockLabel(market.symbol)} · ${market.as_of} 交易日 · 收盘 ${MARKET_PRICE.format(market.close)}`));
       provenance.append(element("p", "instruction-market-note", "模型本轮引用的已冻结行情快照，非实时价格。"));
@@ -418,7 +421,6 @@
         metrics.append(metric);
       }
       article.append(metrics);
-      if (window.tigerStockChart) article.append(window.tigerStockChart(dashboard?.recommendationHistory, research.dataAsOf, item.symbol, false));
       addInstructionReason(article, "执行办法", item.entry_condition, "instruction-execution");
       addInstructionReason(article, "何时撤销 / 离场", item.invalidation, "instruction-invalidation");
       addInstructionReason(article, "主要风险", item.risk_note, "instruction-risk");
@@ -468,15 +470,29 @@
       const entry = element("details", "historical-entry");
       const qualification = modelQualified(record) && structuredDecisionsValid(record);
       const label = connectionFailed && record.runId === data.research?.latest?.runId ? "上次读取记录 · 当前连接未核验" : qualification ? "历史模型指令 · 以当时有效范围为准" : "历史运行 · 未满足模型必需条件";
-      entry.append(element("summary", "", `${dateTime(record.asOf)} · ${label}`));
+      const issue = positiveInteger(record.sequence) ? "第 " + record.sequence + " 期 · " : "";
+      entry.append(element("summary", "", issue + dateTime(record.asOf) + " · " + label));
       entry.append(element("p", "historical-summary", typeof record.summary === "string" ? record.summary : "原记录未提供总体说明。"));
       if (!qualification) entry.append(element("p", "historical-qualification", record.modelMode === "disabled" ? "这条历史运行没有启用模型，不作为本轮交易指令。" : "这条历史运行没有完整的必需模型执行凭据，不作为本轮交易指令。"));
-      const group = data.recommendationHistory?.cohorts?.[record.dataAsOf];
-      if (window.tigerStockChart && group?.runId === record.runId) {
-        for (const symbol of Object.keys(group.stocks)) {
-          entry.append(element("h4", "", stockLabel(symbol)),
-            window.tigerStockChart(data.recommendationHistory, record.dataAsOf, symbol, true));
+      // One article per actual run, even when its quote session was
+      // already used by another edition. Never show a neighbour's picks.
+      if (window.tigerStockChart && qualification) {
+        const picks = record.executionDecisions;
+        const renderCharts = () => {
+          const charts = element("div", "history-charts");
+          for (const item of picks) {
+            charts.append(element("h4", "", stockLabel(item.symbol)),
+              window.tigerStockChart(data.recommendationHistory, item.market_evidence[0].as_of,
+                item.symbol, true, record.runId));
+          }
+          entry.append(charts);
+        };
+        function onToggle() {
+          if (!entry.open) return;
+          entry.removeEventListener("toggle", onToggle);
+          renderCharts();
         }
+        entry.addEventListener("toggle", onToggle);
       }
       for (const decision of record.decisions || []) {
         const note = element("div", "historical-decision");
@@ -484,7 +500,7 @@
         entry.append(note);
       }
       const metadata = element("div", "instruction-identifiers");
-      metadata.append(element("span", "", `运行 ${record.runId || "未提供"}`), element("span", "", `行情截至 ${dateOnly(record.dataAsOf)}`));
+      metadata.append(element("span", "", `运行 ${record.runId || "未提供"}`), element("span", "", `${qualification ? "美股收盘 " + closeLabel(record) : "数据截至 " + dateOnly(record.dataAsOf)}`));
       entry.append(metadata);
       body.append(entry);
     }
@@ -550,19 +566,19 @@
     for (let i = 0; i < 4; i += 1) {
       const value = max - (max - min) * i / 3;
       const position = y(value);
-      svg.append(svgElement("line", { x1: padding.left, x2: width - padding.right, y1: position, y2: position, stroke: "#e9ece1", "stroke-width": 1, "vector-effect": "non-scaling-stroke" }));
+      svg.append(svgElement("line", { x1: padding.left, x2: width - padding.right, y1: position, y2: position, stroke: "#e2e8e9", "stroke-width": 1, "vector-effect": "non-scaling-stroke" }));
       svg.append(svgElement("text", { x: padding.left - 12, y: position + 3, class: "chart-label", "text-anchor": "end" }, `${value.toFixed(1)}%`));
     }
-    svg.append(svgElement("line", { x1: padding.left, x2: width - padding.right, y1: y(0), y2: y(0), stroke: "#c6cebb", "stroke-dasharray": "3 5", "stroke-width": 1, "vector-effect": "non-scaling-stroke" }));
+    svg.append(svgElement("line", { x1: padding.left, x2: width - padding.right, y1: y(0), y2: y(0), stroke: "#b2c2c6", "stroke-dasharray": "3 5", "stroke-width": 1, "vector-effect": "non-scaling-stroke" }));
     const tooltip = element("div", "chart-tooltip");
     tooltip.setAttribute("aria-hidden", "true");
     if (history.length > 1) {
       const path = history.map((point, index) => `${index === 0 ? "M" : "L"}${x(point.asOf).toFixed(2)},${y(point.returnPct).toFixed(2)}`).join(" ");
-      svg.append(svgElement("path", { d: path, fill: "none", stroke: "#9e8526", "stroke-width": 2.3, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }));
+      svg.append(svgElement("path", { d: path, fill: "none", stroke: "#086b67", "stroke-width": 2.3, "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }));
     }
     for (const point of history) {
       const dot = svgElement("g");
-      dot.append(svgElement("circle", { cx: x(point.asOf), cy: y(point.returnPct), r: history.length === 1 ? 6 : 3.5, fill: "#9e8526", stroke: "#fffefa", "stroke-width": 2, "vector-effect": "non-scaling-stroke" }));
+      dot.append(svgElement("circle", { cx: x(point.asOf), cy: y(point.returnPct), r: history.length === 1 ? 6 : 3.5, fill: "#086b67", stroke: "#fffefa", "stroke-width": 2, "vector-effect": "non-scaling-stroke" }));
       dot.append(svgElement("circle", { cx: x(point.asOf), cy: y(point.returnPct), r: 14, fill: "transparent" }));
       const label = `${dateOnly(point.asOf)} · 净资产 ${money(point.nav)} · 累计收益 ${percent(point.returnPct, true)}`;
       dot.append(svgElement("title", {}, label));
@@ -637,7 +653,7 @@
       ["本轮扫描", research ? `${number(research.universeSize)} 只` : "—", "来自本轮研究的扫描记录"],
       ["买入计划", research ? `${plans.filter((row) => row.action === "buy").length} 只` : "—", "研究计划，不是实际成交"],
       ["观察标的", research ? `${plans.filter((row) => row.action === "watch").length} 只` : "—", "条件不足时，保持观察"],
-      ["行情日期", research ? research.dataAsOf.slice(0, 10) : "—", "模型引用的数据，非实时行情"],
+      ["行情日期", closeLabel(research) || "—", "模型引用的数据，非实时行情"],
     ];
     byId("research-metrics").replaceChildren(...rows.map(([label, value, note]) => {
       const card = element("div");
@@ -646,7 +662,37 @@
     }));
   }
 
+  function closeLabel(research) {
+    if (!research) return "";
+    const sessions = new Set(research.executionDecisions.map(item => item.market_evidence[0].as_of));
+    if (sessions.size > 1) return "收盘日见各股";
+    if (sessions.size === 1) return [...sessions][0];
+    return calendarDate(research.dataAsOf) ? research.dataAsOf : "暂无个股收盘日";
+  }
+
+  function showEdition(research, connectionFailed) {
+    const edition = byId("hero-edition-date");
+    const marketDate = closeLabel(research);
+    edition.hidden = !marketDate;
+    edition.replaceChildren();
+    if (marketDate) {
+      edition.append(element("span", "", "报告日期（北京） " + dateOnly(research.asOf)),
+        element("span", "date-divider", " · "), element("span", "", "美股收盘 " + marketDate));
+    }
+    const decision = byId("legacy-decision");
+    const plans = research?.executionDecisions || [];
+    if (!research) decision.textContent = connectionFailed ? "暂未取得本轮决策" : "等待本轮决策";
+    else if (!plans.length) decision.textContent = "本轮无新增单票计划";
+    else if (plans.every(item => expiredAt(item.valid_for))) decision.textContent = "指令已过有效期";
+    else {
+      const buys = plans.filter(item => item.action === "buy").length;
+      decision.replaceChildren(document.createTextNode("买入 "), element("strong", "", buys),
+        document.createTextNode(" · 观察 "), element("strong", "", plans.length - buys));
+    }
+  }
+
   function renderDesk(data, research, connectionFailed = false) {
+    showEdition(research, connectionFailed);
     byId("hero-account-time").textContent = data?.latest ? dateTime(data.latest.asOf) : "待首笔真实记录";
     byId("hero-research-time").textContent = data?.research?.latest ? dateTime(data.research.latest.asOf) : "待已核验研究";
     const days = data?.latest ? Math.max(0, Math.floor((Date.now() - Date.parse(data.latest.asOf)) / 86400000)) : 0;
