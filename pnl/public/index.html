@@ -6,8 +6,15 @@
   <meta name="description" content="Tiger PnL 公开美股研究、个股依据和计划有效期。纸面决策与真实账户持仓、成交及盈亏分别记录。">
   <title>Tiger PnL｜美股研究与账户记录</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/atlas.css">
+  <link rel="stylesheet" href="/atlas-account.css">
   <link rel="stylesheet" href="/stock-paths.css">
-  <script src="/stock-directory.js" defer></script><script src="/stock-paths.js" defer></script><script src="/app.js" defer></script>
+  <script src="/stock-directory.js" defer></script><script src="/stock-paths.js" defer></script>
+  <script src="/atlas-data.js" defer></script>
+  <script src="/atlas-math.js" defer></script>
+  <script src="/atlas.js" defer></script>
+  <script src="/atlas-account.js" defer></script>
+  <script src="/app.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#workspace">跳至研究与账户工作台</a>
@@ -46,6 +53,7 @@
         <p class="edition-dates" id="hero-edition-date" hidden></p>
       </div>
     </section>
+    <section id="atlas" aria-label="研究地图" hidden></section>
     <div class="report-tools">
     <div class="sub-tabs" role="tablist" aria-label="决策日报栏目">
       <button type="button" role="tab" id="research-tab-overview" aria-controls="research-panel-overview" aria-selected="true" tabindex="0" data-tab-group="research" data-tab="overview">本轮总览</button>
@@ -88,6 +96,7 @@
   </div>
   <div id="main-panel-account" class="main-panel" role="tabpanel" aria-labelledby="main-tab-account" tabindex="0" data-panel-group="main" data-panel="account" hidden>
     <div class="reading-guide" id="account"><span class="guide-label">真实账户</span><p>这里展示实际账户快照和真人执行回报。没有新的账户凭证时，日期和数值保持原样。</p><a href="#methodology">查看收益口径 →</a></div>
+    <section id="atlas-account" aria-label="资产配置回放" hidden></section>
     <section class="section performance-section" id="performance" aria-labelledby="performance-title" aria-busy="true">
       <div class="section-heading">
         <div><p class="section-index">01 / PERFORMANCE</p><h2 id="performance-title">真实账户表现</h2></div>

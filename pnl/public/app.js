@@ -630,8 +630,16 @@
       byId("connection-notice").hidden = true;
       if (data.status === "active") renderActive(data); else renderAwaiting();
       renderResearch(data);
+      const qualify = record => modelQualified(record) && structuredDecisionsValid(record);
+      window.TigerAtlas?.render(byId("atlas"), data, qualify, (tab, code) => {
+        activateTab("research", tab);
+        if (tab === "stocks" && code) activateTab("stock", code);
+        byId("research-panel-" + tab).scrollIntoView({ block: "start" });
+      });
+      window.TigerAtlasAccount?.render(byId("atlas-account"), data, qualify);
       byId("last-read").textContent = `最近读取 ${dateTime(new Date().toISOString())}`;
     } catch (error) {
+      window.TigerAtlas?.clear(byId("atlas"));
       if (!dashboard) renderAwaiting(true);
       renderInstructionState("error", "当前无法核验最新模型指令", "本轮未取得完整的最新记录，当前不展示可执行的新指令。请重新读取；历史记录的原生成时间和有效范围保持不变。" );
       if (dashboard) renderHistoricalResearch(dashboard, null, true);
@@ -686,6 +694,11 @@
     else if (plans.every(item => expiredAt(item.valid_for))) decision.textContent = "指令已过有效期";
     else {
       const buys = plans.filter(item => item.action === "buy").length;
+      if (!buys) {
+        decision.replaceChildren(document.createTextNode("观察 "), element("strong", "", plans.length),
+          document.createTextNode(" 只，暂无新增买入计划"));
+        return;
+      }
       decision.replaceChildren(document.createTextNode("买入 "), element("strong", "", buys),
         document.createTextNode(" · 观察 "), element("strong", "", plans.length - buys));
     }
@@ -805,6 +818,10 @@
     const main = ["research", "account", "method"].includes(hash) ? hash
       : ["performance", "positions", "executions"].includes(hash) ? "account"
       : ["whitepaper", "principles", "methodology"].includes(hash) ? "method" : null;
+    if (hash === "top" || hash === "atlas") {
+      activateTab("main", "research");
+      return;
+    }
     if (!main) return;
     activateTab("main", main);
     const target = byId(hash) || byId("workspace");

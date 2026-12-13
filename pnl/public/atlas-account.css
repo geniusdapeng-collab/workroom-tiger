@@ -1,0 +1,106 @@
+#atlas-account {
+  --aa-muted:#afc5d1;
+  --aa-line:#86b2c044;
+  --aa-gold:#ffd08e;
+  margin-top:18px;
+  color:#f5fbff;
+  background:linear-gradient(112deg,#091b2a,#113044);
+  border-radius:15px;
+  overflow-wrap:anywhere;
+  font-variant-numeric:tabular-nums;
+}
+#atlas-account :focus-visible { outline-color:var(--aa-gold) }
+#atlas-account .aa-message { padding:24px }
+.aa-header,.aa-more,.aa-controls,.aa-fact,.aa-stock { display:flex; align-items:center; gap:6px 14px }
+.aa-header,.aa-more,.aa-stock { flex-wrap:wrap }
+.aa-header {
+  padding:20px clamp(16px,3vw,34px);
+  justify-content:space-between;
+  border-bottom:1px solid var(--aa-line);
+}
+.aa-header h2 { color:inherit; font-size:21px }
+.aa-date { color:var(--aa-gold); font-size:14px }
+.aa-portfolio { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); align-items:center }
+.aa-field {
+  padding:14px 12px;
+  text-align:center;
+  color:var(--aa-muted);
+  font-size:13px;
+  background:radial-gradient(ellipse,#0d61753b,transparent 70%);
+}
+.aa-map { width:100%; max-height:320px; margin:auto }
+.aa-orb.aa-gain { color:#087b6c }
+.aa-orb.aa-loss { color:#ac4442 }
+.aa-orb.aa-flat { color:#24536c }
+.aa-orb text { text-anchor:middle; fill:#fff; font-weight:650; pointer-events:none }
+.aa-orb text+text { font-weight:500; fill:#f0fbff }
+.aa-ring { stroke:var(--aa-gold); stroke-width:2 }
+.aa-orb:not(:only-of-type) { cursor:pointer }
+.aa-orb:not(:only-of-type):hover circle:first-of-type { stroke:#f5fbff; stroke-width:2 }
+.aa-orb:not(:only-of-type):active { opacity:.8 }
+.aa-book { min-width:0; padding:20px clamp(16px,3vw,34px); font-size:14px }
+.aa-summary>span,.aa-summary p { color:var(--aa-muted); font-size:13px }
+.aa-summary>strong { display:block; color:#fff; font:600 clamp(23px,3vw,34px)/1.5 var(--sans) }
+.aa-summary { padding-bottom:14px }
+.aa-picker {
+  width:100%;
+  background:#163b4e;
+  color:white;
+  border-radius:6px;
+  border:1px solid #658597;
+  padding:8px;
+  min-height:44px;
+  margin-bottom:10px;
+  font:inherit;
+  cursor:pointer;
+}
+.aa-picker:hover { border-color:var(--aa-gold) }
+.aa-fact { align-items:baseline; justify-content:space-between; padding:6px 0; border-top:1px solid var(--aa-line) }
+.aa-fact>span { color:var(--aa-muted) }
+.aa-fact>strong { text-align:right; min-width:0 }
+.aa-note { font-size:13px; line-height:1.8; color:var(--aa-muted); margin-top:8px }
+.aa-note strong { font-weight:600; color:var(--aa-gold) }
+.aa-gain { color:#6ae7c6 }
+.aa-loss { color:#ff998d }
+.aa-controls,.aa-more { padding:5px clamp(16px,3vw,34px); font-size:13px }
+.aa-controls button,.aa-more button {
+  border:1px solid #658597;
+  border-radius:6px;
+  min-height:42px;
+  padding:7px 12px;
+  white-space:nowrap;
+}
+.aa-controls button:enabled:hover,.aa-more button:enabled:hover { color:var(--aa-gold); border-color:currentColor }
+.aa-controls { padding-top:16px }
+.aa-timeline { width:100%; min-width:0; height:38px; cursor:pointer; accent-color:var(--aa-gold) }
+.aa-more { color:var(--aa-muted); padding-bottom:14px }
+.aa-more button { color:white }
+.aa-analysis {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  border-top:1px solid var(--aa-line);
+  font-size:13px;
+}
+.aa-analysis h3 { font-size:16px; color:inherit }
+.aa-analysis>div { padding:19px clamp(16px,3vw,34px) }
+.aa-analysis>div+div { border-left:1px solid var(--aa-line) }
+.aa-list { margin-top:10px }
+.aa-stock,.aa-plan { justify-content:space-between; padding:9px 0; border-top:1px solid var(--aa-line) }
+.aa-stock strong { margin-right:auto }
+.aa-plan p { color:var(--aa-muted) }
+.aa-breakdown summary { min-height:44px; padding:10px 0; color:var(--aa-gold) }
+.aa-breakdown summary:hover { color:#fff }
+@media (max-width:740px) {
+  .aa-portfolio,.aa-analysis { grid-template-columns:minmax(0,1fr) }
+  .aa-header { padding-block:14px }
+  .aa-date { display:block; width:100%; font-size:13px }
+  .aa-field { padding:10px 5px }
+  .aa-book { padding-top:2px }
+  .aa-analysis>div+div { border-left:0; border-top:1px solid var(--aa-line) }
+  .aa-controls { gap:7px }
+  .aa-stock { gap:5px }
+}
+@media print {
+  #atlas-account { print-color-adjust:exact }
+  .aa-controls,.aa-more button { display:none }
+}

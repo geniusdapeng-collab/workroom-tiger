@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { constants } from 'node:fs';
 import { mkdir, open, readFile, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
@@ -67,18 +68,113 @@ export function invokeAgent(operation, input, config, timeoutMs) {
   });
 }
 
-async function evidenceFile(stateRoot, runId, name, refs) {
+async function evidenceFile(stateRoot, runId, name, refs, maxBytes = 1_048_576) {
   const matches = refs.filter(ref => ref.path === name); const reference = matches[0];
   if (matches.length !== 1 || !reference || !safeEvidencePath(reference.path) || !/^[a-f0-9]{64}$/.test(reference.sha256)) error('EVIDENCE_MISSING', 'Required unique verified artifact reference is missing');
-  const trustedRoot = await realpath(stateRoot); const root = await realpath(resolve(trustedRoot, 'runs', runId));
-  if (!root.startsWith(`${trustedRoot}${sep}runs${sep}`)) error('EVIDENCE_INVALID', 'Run artifact escapes the trusted state root');
-  const file = await realpath(resolve(root, name));
-  if (!file.startsWith(`${root}${sep}`)) error('EVIDENCE_INVALID', 'Verified artifact escapes its run directory');
-  const info = await stat(file);
-  if (!info.isFile() || info.size !== reference.bytes || info.size > 1_048_576) error('EVIDENCE_INVALID', 'Verified artifact size differs');
-  const bytes = await readFile(file);
-  if (sha256(bytes) !== reference.sha256) error('EVIDENCE_HASH_MISMATCH', 'Verified artifact hash differs');
-  return parseJson(bytes, 1_048_576);
+  try {
+    const trustedRoot = await realpath(stateRoot);
+    const target = resolve(trustedRoot, 'runs', runId, name);
+    if (await realpath(target) !== target) error('EVIDENCE_INVALID', 'Verified artifact path was redirected');
+    const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size !== reference.bytes || info.size > maxBytes) error('EVIDENCE_INVALID', 'Verified artifact size differs');
+      const bytes = await handle.readFile();
+      if (bytes.length !== reference.bytes || sha256(bytes) !== reference.sha256) error('EVIDENCE_HASH_MISMATCH', 'Verified artifact hash differs');
+      return parseJson(bytes, maxBytes);
+    } finally { await handle.close(); }
+  } catch (cause) {
+    if (cause instanceof SyncError) throw cause;
+    if (cause.code === 'ENOENT') error('EVIDENCE_MISSING', 'Verified evidence file is missing');
+    error('EVIDENCE_INVALID', 'Unable to read the verified artifact as bounded JSON');
+  }
+}
+
+function scanGate(rows, name, expected) {
+  const counts = { denominator: 0, passed: 0, rejected: 0, unknown: 0, not_applicable: 0 };
+  const reasons = new Map();
+  const values = rows.map(row => {
+    const gate = row?.gates?.[name];
+    if (!['passed', 'rejected', 'unknown', 'not_applicable'].includes(gate?.status)
+        || !Array.isArray(gate.reasons) || gate.reasons.some(code => typeof code !== 'string' || !/^[a-z][a-z0-9_]{0,79}$/.test(code))) {
+      error('EVIDENCE_INVALID', 'Research gate has an invalid status or reason');
+    }
+    counts[gate.status]++;
+    if (gate.status !== 'not_applicable') counts.denominator++;
+    for (const reason of gate.reasons) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+    return { passed: gate.status === 'passed' ? true : gate.status === 'rejected' ? false : null,
+      reason: gate.reasons.join('、') };
+  });
+  counts.overlapping_reasons = Object.fromEntries(reasons);
+  if (canonical(counts) !== canonical(expected)) error('EVIDENCE_INVALID', 'Research gate totals differ from the verified audit');
+  return values;
+}
+
+// Only the fixed result named by the sealed receipt AND both CLI responses may
+// supply chart fields. Never search the reports directory for a recent file.
+async function readAtlas(stateRoot, sealed, receipt, verification) {
+  const { summary, run_id: runId } = sealed;
+  const day = summary.as_of.market_date;
+  const audit = summary.disclosures.research_audit;
+  if (!validDate(day) || audit?.contract !== 'tiger.research-audit.v1' || !audit.funnel) {
+    error('EVIDENCE_INVALID', 'Unknown research audit or invalid market date');
+  }
+  const name = 'work/reports/result_' + day.replaceAll('-', '') + '.json';
+  const refs = [sealed.artifacts, receipt.evidence_refs, verification.evidence_refs].map(list => {
+    const matches = Array.isArray(list) ? list.filter(ref => ref?.path === name) : [];
+    if (matches.length !== 1 || matches[0].schema !== 'application/json') error('EVIDENCE_MISSING', 'Required verified research result is missing or ambiguous');
+    return matches[0];
+  });
+  if (refs.some(ref => canonical(ref) !== canonical(refs[0]))) error('EVIDENCE_INVALID', 'Research result references disagree');
+  // The private report also holds price windows and audit traces. Its read
+  // budget is separate from the unchanged 1 MiB public submission ceiling.
+  const result = await evidenceFile(stateRoot, runId, name, verification.evidence_refs, 16 * 1024 * 1024);
+  const raw = result?.raw;
+  const detail = raw?.research_audit;
+  const funnel = detail?.funnel;
+  const stats = summary.disclosures.scan_stats;
+  if (result?.trade_date !== day || raw?.synthetic !== false
+      || (Object.hasOwn(raw, 'run_id') && raw.run_id !== runId)
+      || raw.freshness?.benchmark_last_bar !== summary.as_of.benchmark_last_bar
+      || canonical(raw.freshness) !== canonical(summary.as_of.freshness)
+      || raw.action_summary !== summary.action_summary || canonical(raw.model) !== canonical(summary.model)
+      || canonical(raw.execution_decisions) !== canonical(summary.execution_decisions)
+      || canonical(raw.scan_stats) !== canonical(stats) || canonical(result.picks) !== canonical(summary.picks)
+      || !Array.isArray(result.watchlist) || !Array.isArray(result.chains)
+      || result.watchlist.length !== stats.selected || audit.funnel.hard_filter?.passed !== stats.passed
+      || canonical(result.watchlist.slice(0, Object.hasOwn(raw, 'recommendations') ? 10 : 5)) !== canonical(summary.watchlist)
+      || detail?.contract !== audit.contract || !Array.isArray(funnel?.rows)
+      || funnel.universe_size !== stats.universe_size || funnel.rows.length !== stats.universe_size
+      || canonical(funnel.gates) !== canonical(audit.funnel)) {
+    error('EVIDENCE_INVALID', 'Research result differs from the sealed decisions or audit');
+  }
+  const quote = scanGate(funnel.rows, 'market_data', audit.funnel.market_data);
+  const hard = scanGate(funnel.rows, 'hard_filter', audit.funnel.hard_filter);
+  const setup = scanGate(funnel.rows, 'entry_setup', audit.funnel.entry_setup);
+  const risk = scanGate(funnel.rows, 'numeric_risk', audit.funnel.numeric_risk);
+  const pool = funnel.rows.map(({ ticker: code, model_action: action }, i) => ({
+    code, ok: hard[i].passed, block: risk[i].reason.split('、').includes('market_block'),
+    watch: action === 'watch', setup: setup[i].passed, action, quote: quote[i].passed,
+    reason: hard[i].reason, setupReason: setup[i].reason, riskReason: risk[i].reason,
+  }));
+  const names = new Map();
+  const leaders = new Map([['upstream', '上游'], ['midstream', '中游'], ['downstream', '下游']]);
+  const chains = result.chains.map(chain => {
+    if (!chain || typeof chain.chain_id !== 'string' || !chain.chain_id || names.has(chain.chain_id)) {
+      error('EVIDENCE_INVALID', 'Research chain identity is invalid or repeated');
+    }
+    names.set(chain.chain_id, chain.name);
+    return { name: chain.name, score: chain.ics, phase: chain.stage,
+      leader: leaders.get(chain.leading_link) ?? chain.leading_link, rotation: chain.rotation_signal, hot: chain.hot };
+  });
+  const prices = new Map(summary.execution_decisions.map(item => [item.symbol, item.market_evidence[0].close]));
+  const stocks = result.watchlist.map(row => {
+    if (!row || (prices.has(row.ticker) && prices.get(row.ticker) !== row.price)) {
+      error('EVIDENCE_INVALID', 'Research candidate price differs from the frozen close');
+    }
+    return { code: row.ticker, group: names.get(row.chain_id) ?? '未标注', key: row.key_level === 0 ? null : row.key_level };
+  });
+  return { pool, chains, stocks };
 }
 
 export async function buildResearch({ receipt, verification, stateRoot, profile, idempotencyKey, expectedRequest = null }) {
@@ -106,8 +202,13 @@ export async function buildResearch({ receipt, verification, stateRoot, profile,
   const universeSize = disclosures.scan_stats?.universe_size;
   if (!Number.isSafeInteger(universeSize) || universeSize < 0) error('EVIDENCE_INVALID', 'Verified research universe size is missing');
   const record = { schemaVersion: 2, idempotencyKey, asOf, runId, receiptHash: receipt.verification.receipt_sha256, dataAsOf: summary.as_of?.benchmark_last_bar, executionMode: 'paper', modelMode: 'enabled', status: receipt.status, universeSize, summary: summary.action_summary, decisions, model: summary.model, executionDecisions: summary.execution_decisions };
+  // Older sealed runs have no independently reconstructed funnel. Keep their
+  // historical payload exactly as it was and do not open any report for them.
+  if (Object.hasOwn(disclosures, 'research_audit')) record.atlas = await readAtlas(stateRoot, raw, receipt, verification);
   validateResearch(record);
-  return { record, originalRequest: original, evidence: { runId, receiptHash: record.receiptHash, sourceTreeHash: verification.data?.source?.tree_sha256 ?? null, status: record.status, evidenceCount: verification.verification.evidence_count, checks: verification.verification.checks } };
+  const payload = canonical(record);
+  if (Buffer.byteLength(payload) > 1_048_576) error('PUBLICATION_TOO_LARGE', 'Verified research exceeds the website submission limit');
+  return { record, originalRequest: original, evidence: { runId, receiptHash: record.receiptHash, payloadHash: sha256(payload), sourceTreeHash: verification.data?.source?.tree_sha256 ?? null, status: record.status, evidenceCount: verification.verification.evidence_count, checks: verification.verification.checks } };
 }
 
 export async function syncResearch({ env = process.env, date = marketDate(), profile = env.TIGER_PNL_RESEARCH_PROFILE ?? MODEL_PROFILE, runId = null, observeMs = 50000, allowLocalHttp = false } = {}, { invoke = invokeAgent, publish = publishRecord } = {}) {
@@ -134,6 +235,8 @@ export async function syncResearch({ env = process.env, date = marketDate(), pro
         if (!['verified', 'published'].includes(state.phase)) error('SYNC_STATE_CONFLICT', 'Persistent payload has no verified publication phase');
         if (state.payload.schemaVersion !== 2) error('SYNC_STATE_CONFLICT', 'Persistent payload must match the required model research contract');
         validateResearch(state.payload);
+        if ((state.payload.atlas || state.evidence?.payloadHash !== undefined)
+            && state.evidence?.payloadHash !== sha256(canonical(state.payload))) error('SYNC_STATE_CONFLICT', 'Persistent research payload changed after verification');
         if (state.payload.runId !== state.runId || state.payload.idempotencyKey !== `pnl-${identity}`) error('SYNC_STATE_CONFLICT', 'Persistent publication identity differs');
       }
       if (['verified', 'published'].includes(state.phase) && (!state.payload || state.evidence?.receiptHash !== state.payload.receiptHash || state.evidence?.runId !== state.runId)) error('SYNC_STATE_CONFLICT', 'Persistent verified evidence is missing or differs');
