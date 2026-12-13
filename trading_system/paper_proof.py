@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import datetime
 from types import SimpleNamespace
 
-from .agent_evidence import (EvidenceInvalid, normalize, read_bytes, read_json,
-                             read_snapshot, strict_json)
+from .agent_evidence import (EvidenceInvalid, digest, json_bytes, normalize, read_bytes,
+                             read_json, read_snapshot, strict_json, verify_ref)
 from .calibration import CalibrationLayer
 from .paper_ledger import CONTRACT, PaperObservations, project_journal
 from .redline.execution import PUBLIC_PROVIDER_NAMES, StrictObservationError, market_observation
@@ -76,6 +76,62 @@ def _recorded_histories(output, read, day):
             raise ValueError("Selected paper history differs from recorded provider response")
         histories[ticker] = projected
     return histories
+
+
+_CALIBRATION = "trading_system/calibration.py"
+_PROOF = "trading_system/paper_proof.py"
+_LEGACY_CALIBRATION = "dc37e6c67a9272a1ef88630740224084c74e1847efa6508a897938d457139df7"
+_LEGACY_PROOF = "f0835e70549d1c1387b40df13f434be0f73190380a87ead858ea7facc084a447"
+
+
+def _legacy_calibration(run, admission, swing):
+    """Only a verified pre-swing source pair can select rounded-R replay.
+
+    The runtime already verifies the entire source inventory. Bind the choice
+    here to the same admitted bytes, never to reported wins or a failed check.
+    """
+    if "source_sha256" not in admission:
+        return False  # Standalone checks without source identity only use today's rules.
+    encoded = read_bytes(run, "source-manifest.json")
+    if digest(encoded) != admission["source_sha256"]:
+        raise ValueError("Unbound calibration source manifest")
+    manifest = strict_json(encoded)
+    files = manifest["files"]
+    if (manifest["schema"] != "tiger.source.v1" or not isinstance(files, list)
+            or manifest["tree_sha256"] != digest(json_bytes(files))):
+        raise ValueError("Invalid calibration source tree")
+    refs = {ref["path"]: ref for ref in files}
+    if len(refs) != len(files):
+        raise ValueError("Duplicate calibration source reference")
+    for path in (_CALIBRATION, _PROOF):
+        verify_ref(run / "source", refs[path], schema="application/source")
+    legacy = refs[_CALIBRATION]["sha256"] == _LEGACY_CALIBRATION
+    if legacy and (swing or "trading_system/swing_workflow.py" in refs
+                   or refs[_PROOF]["sha256"] != _LEGACY_PROOF):
+        raise ValueError("Inconsistent pre-swing calibration identity")
+    return legacy
+
+
+def _paper_calibration(journal, *, legacy):
+    """Historical projection is read-only and never used for new settlements."""
+    layer = CalibrationLayer()
+    samples = layer.collect_samples(journal, paper_only=True)
+    if legacy:
+        if any(row.get("swing_policy") for row in journal):
+            raise ValueError("Pre-swing receipt includes a swing settlement")
+        for sample in samples:
+            sample["win"] = sample["r"] > 0
+    summary = layer.summarize(samples)
+    if legacy and summary["status"] == "calibrated":
+        for bucket in summary["buckets"]:
+            bucket.pop("entry_days", None)
+        rates = [bucket["win_rate"] for bucket in summary["buckets"] if bucket["n"]]
+        monotonic = bool(rates) and all(b >= a - 1e-9 for a, b in zip(rates, rates[1:]))
+        summary["monotonic"] = monotonic
+        summary["disclosure"] = (
+            f"校准样本 {len(samples)} 条（≥{layer.min_samples}），输出校准曲线点；"
+            f"分数-结果单调性：{'成立' if monotonic else '不成立（需复盘）'}")
+    return samples, {**summary, "basis": "after_paper_execution"}
 
 
 def verify_paper_execution(run, admission, result, sim):
@@ -169,11 +225,10 @@ def verify_paper_execution(run, admission, result, sim):
                 or output("journal.log")["value"]["records"] != journal
                 or output("journal.settle")["value"]["records"] != journal):
             raise ValueError("Journal is not the projection of paper execution")
-        calibration = CalibrationLayer()
-        samples = calibration.collect_samples(journal, paper_only=True)
+        samples, summary = _paper_calibration(
+            journal, legacy=_legacy_calibration(run, admission, swing))
         if (samples != read_json(run, "work/reports/calibration_samples.json")
-                or result["raw"]["calibration"] != {
-                    **calibration.summarize(samples), "basis": "after_paper_execution"}):
+                or result["raw"]["calibration"] != summary):
             raise ValueError("Calibration does not use authoritative settlements")
         disclosure = {"contract": CONTRACT, "events": transition["events"],
                       "observation_status": transition["observation_status"]}

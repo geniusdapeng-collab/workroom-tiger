@@ -14,7 +14,9 @@ import re
 import subprocess
 import sys
 
-METHOD = "market.yahoo.earnings_calendar"
+# The parent recovery journal reuses provider observations only when the
+# stage, ordinal, method and exact request match within the same admission.
+METHOD = "provider.yahoo.earnings_calendar"
 LIMIT = 16
 TIMEOUT = 45
 
