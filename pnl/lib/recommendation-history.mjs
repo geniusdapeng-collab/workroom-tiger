@@ -73,10 +73,17 @@ export async function refreshHistory(history, records, getBars = loadBars, now =
     if (!cached.has(symbol)) cached.set(symbol, getBars(symbol));
     return cached.get(symbol);
   }
-  const sessions = Object.keys(await quotes('SPY')).filter(d => d <= end).sort();
+  const spy = await quotes('SPY');
+  const sessions = Object.keys(spy).filter(d => d <= end).sort();
   if (!sessions.length) throw new Error('No completed benchmark sessions');
   if (history.asOf && history.asOf > sessions.at(-1)) throw new Error('Benchmark data regressed');
   history.asOf = sessions.at(-1);
+  // Reuse the exchange calendar request. Never emit incomplete sessions or OHLC payloads.
+  const closes = history.benchmark ??= {};
+  for (const day of sessions) {
+    const close = spy[day]?.close ?? spy[day];
+    if (calendarDay.test(day) && Number.isFinite(close) && close > 0) closes[day] = close;
+  }
   // The exchange proxy supplies the only dates used to space points.
   // A missing stock bar on a known session leaves a gap in the line.
   history.sessions = [...new Set([...(history.sessions || []), ...sessions])].sort();
