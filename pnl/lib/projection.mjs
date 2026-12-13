@@ -36,3 +36,20 @@ export function dashboard(entries, now = new Date().toISOString(), researchEntri
   result.records = entries.slice(-20).reverse().map(publicRecord);
   return result;
 }
+
+// Entries have passed ResearchLedger validation and are ordered by sequence.
+// Do not infer a second research event from an extra price, a retry or a
+// second copy of the latest decision. The quote cache may lag publication.
+export function selectionHistory(history, entries) {
+  const appearances = Object.create(null);
+  for (const { sequence, acceptedAt, record } of entries) {
+    if (![2, 3].includes(record.schemaVersion) || record.status !== 'completed'
+        || record.modelMode !== 'enabled') continue;
+    for (const item of record.executionDecisions) {
+      const events = appearances[item.symbol] ??= [];
+      events.push({ sequence, runId: record.runId, asOf: record.asOf,
+        publishedAt: acceptedAt, marketDate: item.market_evidence[0].as_of, action: item.action });
+    }
+  }
+  return { ...history, appearances };
+}
