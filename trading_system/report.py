@@ -8,7 +8,7 @@ from html import escape
 from pathlib import Path
 import re
 
-from . import config
+from . import config, short_swing
 from .data_models import PipelineResult
 from .stock_labels import stock_label
 from .selection_opinions import METHOD, selection_opinions
@@ -427,6 +427,7 @@ def research_audit_tables(raw: dict) -> list[tuple[str, tuple, list]]:
 
 def render_markdown(r: PipelineResult) -> str:
     m = r.mrs
+    swing = short_swing.enabled(r.raw)
     mk = r.raw.get("market") or {}
     mk_grad = r.raw.get("market_grad") or {}
     instructions = model_instructions(r.raw)
@@ -436,8 +437,15 @@ def render_markdown(r: PipelineResult) -> str:
     lines: list[str] = []
     lines.append(f"# AI 短线{_market_name(r.raw)}交易日报 — {r.trade_date}")
     lines.append("")
-    lines.append(f"> 数据源: {r.provider} ｜ 股票池: {r.raw.get('universe_mode')} "
-                 f"（覆盖 {r.raw.get('data_coverage')}）｜ 耗时 {r.raw.get('elapsed_s')}s")
+    elapsed = r.raw.get("elapsed_s")
+    duration = f"{elapsed}s" if short_swing.finite(elapsed) else "未知"
+    lines.append(f"> 数据源: {r.provider} ｜ 股票池: {r.raw.get('universe_mode') or '未知'} "
+                 f"（覆盖 {r.raw.get('data_coverage', '未知')}）｜ 耗时 {duration}")
+    if swing:
+        approval = (r.raw.get("swing_market") or {}).get("eligible_score")
+        score = f"{approval:.2f}" if short_swing.finite(approval) else "待核"
+        lines.append("> Tiger 美股公开情报研究 v2 · 方法来源《TigerBot 美股短线交易白皮书》2026.12.12 版。")
+        lines.append(f"> 风险分档值 {score}，按当轮证据、账户限制和交易卡片复核纸面计划。")
     lines.append(f"> {_universe_note(r.raw)}")
     lines.append(f"> {_freshness_note(r.raw)}")
     lines.append(f"> 行情报价币种：{_market_currency(r.raw)}")
@@ -451,9 +459,11 @@ def render_markdown(r: PipelineResult) -> str:
             grad_txt = ("毕业条件已满足" if mk_grad.get("graduated", True) else
                         f"新市场验证期（{mk_grad.get('settled', 0)}"
                         f"/{mk_grad.get('required', 50)}）·轻仓门槛保留") + "；交易记账已暂停"
-        lines.append(f"> 市场: **{mk.get('name')}**（{mk.get('market_id')} ｜ "
-                     f"{mk.get('timezone')} ｜ 结算 {mk.get('settlement')} ｜ "
-                     f"{mk.get('limit_note')}）｜ 通道状态: {grad_txt}")
+        if "graduated" not in mk_grad and not _execution_blocked(r.raw):
+            grad_txt = "未记录"
+        lines.append(f"> 市场: **{mk.get('name') or _market_name(r.raw)}**（{mk.get('market_id') or '未知'} ｜ "
+                     f"{mk.get('timezone') or '时区未知'} ｜ 结算 {mk.get('settlement') or '未知'} ｜ "
+                     f"{mk.get('limit_note') or '规则未记录'}）｜ 通道状态: {grad_txt}")
     lines.append("")
 
     opinions = selection_opinions(r, research_status, instructions)
@@ -493,7 +503,12 @@ def render_markdown(r: PipelineResult) -> str:
         sub_sectors = [s for s in r.sectors if s.in_sub_pool]
         main_txt = "；".join(f"{s.etf}(SHS {s.shs})" for s in main_sectors) or "无"
         lines.append(f"1. **市场状态（MRS*）**：{m.mrs_star}/10（{m.regime}，k={m.k}）")
-        lines.append(f"2. **总仓位上限**：{m.position_cap[0]:.0%} - {m.position_cap[1]:.0%}")
+        if swing:
+            cap = (r.raw.get("entry_budget") or {}).get("gross_cap")
+            limit = f"{cap:.1%}" if short_swing.finite(cap) else "待核"
+            lines.append(f"2. **批准总仓上限**：{limit}")
+        else:
+            lines.append(f"2. **总仓位上限**：{m.position_cap[0]:.0%} - {m.position_cap[1]:.0%}")
         lines.append(f"3. **主线板块**：{main_txt}" +
                      (f" ｜ 次主线: " + "；".join(f"{s.etf}(SHS {s.shs})" for s in sub_sectors) if sub_sectors else ""))
         lines.append(f"4. **允许交易标的**：{len(r.picks)} 只 → " +
@@ -545,7 +560,7 @@ def render_markdown(r: PipelineResult) -> str:
     lines.append("|---|---|---|---|---|---|---|---|")
     for s in r.sectors:
         pool = "主线" if s.in_main_pool else "次主线" if s.in_sub_pool else ""
-        breadth = f"{s.breadth:.0f}%" if s.breadth == s.breadth else "N/A"
+        breadth = f"{s.breadth:.0f}%" if s.breadth is not None and s.breadth == s.breadth else "N/A"
         f_ = lambda k: s.factors.get(k) if s.factors.get(k) is not None else "—"
         lines.append(f"| {s.etf} | {s.shs} | {f_('macro')} | {f_('flow')} "
                      f"| {f_('narr')} | {f_('micro')} | {breadth} | {pool} |")
@@ -557,7 +572,7 @@ def render_markdown(r: PipelineResult) -> str:
     lines.append("| 产业链 | ICS | 周期阶段 | 领涨环节 | 链内广度 | 轮动信号 | 热区 |")
     lines.append("|---|---|---|---|---|---|---|")
     for c in r.chains:
-        breadth = f"{c.breadth:.0f}%" if c.breadth == c.breadth else "N/A"
+        breadth = f"{c.breadth:.0f}%" if short_swing.finite(c.breadth) else "N/A"
         lines.append(f"| {c.name} | {c.ics} | {c.stage} | {c.leading_link} | {breadth} "
                      f"| {c.rotation_signal} | {'🔥' if c.hot else ''} |")
     lines.append("")
@@ -639,7 +654,11 @@ def render_markdown(r: PipelineResult) -> str:
                  "模型不可用或回复不合格会阻止本轮完成。" if mandatory_model else
                  "- 叙事兑现（EPS 修正/指引）自 v5.0 起由 LLM 驱动（NarrativeAgent）；"
                  "LLM 不可用时按红线透传并剔除再归一化，绝不用规则估算。")
-    lines.append("- 微观（GEX/0DTE/Skew）免费源缺失：缺失因子在聚合时【剔除并再归一化】，"
+    if swing:
+        lines.append("- 短线纸面规则按主线、已确认形态、扣费后空间及财报窗口逐项审批。"
+                     "只在指定开盘有效，第 3 日复核，第 5 日计划退出。缺少合格期权资料时剔除该项。")
+    else:
+        lines.append("- 微观（GEX/0DTE/Skew）免费源缺失：缺失因子在聚合时【剔除并再归一化】，"
                  "期权维度（PCR/IV 分位）随信号日记逐日积累满 10 个样本后自动启用真实评分。")
     if instructions is None:
         lines.append(f"- 多空辩论证据层（v6.3 S2）：仅灰区标的触发（每日上限 "
@@ -654,20 +673,27 @@ def render_markdown(r: PipelineResult) -> str:
         lines.append("")
         lines.append("### 多市场披露（S4：框架不变、输入替换）")
         lines.append("")
-        bmk = mk.get("benchmarks", {})
-        lines.append(f"- 基准组：指数 {bmk.get('index_label', bmk.get('index'))}"
-                     f"（{bmk.get('index')}）｜ 利率 {bmk.get('rate_label', bmk.get('rate'))}"
-                     f"（{bmk.get('rate')}）｜ 波动率 {bmk.get('vol_label', bmk.get('vol'))}"
-                     f"（{bmk.get('vol')}）")
+        bmk = mk.get("benchmarks") or {}
+        benchmarks = []
+        for key, name in (("index", "指数"), ("rate", "利率"), ("vol", "波动率")):
+            code, label = bmk.get(key), bmk.get(key + "_label")
+            value = f"{label}（{code}）" if label and code else label or code or "未知"
+            benchmarks.append(f"{name} {value}")
+        lines.append("- 基准组：" + " ｜ ".join(benchmarks))
         fresh = r.raw.get("freshness") or {}
         if fresh.get("benchmark_missing"):
             lines.append(f"- ⚠️ 基准缺失（剔除再归一化，不钉中性分）: "
                          f"{'、'.join(fresh['benchmark_missing'])}")
         if fresh.get("sector_breadth_missing"):
             lines.append(f"- ⚠️ {fresh['sector_breadth_missing']}")
-        sf = mk.get("scan_filters", {})
-        lines.append(f"- 扫描硬过滤：价格 ≥ {sf.get('min_price')} {sf.get('currency')} ｜ "
-                     f"20 日成交额 ≥ {sf.get('min_adv'):,} {sf.get('currency')}")
+        sf = mk.get("scan_filters") or {}
+        adv = sf.get("min_adv")
+        if short_swing.finite(sf.get("min_price")) and short_swing.finite(adv):
+            unit = sf.get("currency") or _market_currency(r.raw)
+            lines.append(f"- 扫描硬过滤：价格 ≥ {sf['min_price']} {unit} ｜ "
+                         f"20 日平均成交额 ≥ {adv:,} {unit}")
+        else:
+            lines.append("- 扫描硬过滤：未记录完整的价格和成交额门槛。")
         lines.append(f"- 产业链映射覆盖率（本市场）: {r.raw.get('chain_coverage', '—')}")
         comp = r.raw.get("compliance") or []
         violations = [c for c in comp if not c.get("allowed")]
@@ -680,8 +706,10 @@ def render_markdown(r: PipelineResult) -> str:
         elif _execution_blocked(r.raw):
             lines.append(f"  - 本轮市场规则校验 {len(comp)} 笔，未命中违反项；"
                          "币种边界仍阻止交易记账")
-        else:
+        elif comp:
             lines.append(f"  - 本轮校验 {len(comp)} 笔买入请求，全部放行（无违反项）")
+        else:
+            lines.append("  - 本轮未记录买入请求校验结果。")
         if not mk_grad.get("graduated", True):
             lines.append(f"- D7 轻仓通道：新市场验证期（{mk_grad.get('settled', 0)}"
                          f"/{mk_grad.get('required', 50)}），全部放行标的强制轻仓 "

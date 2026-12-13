@@ -259,14 +259,14 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
                    as_of: datetime, market_snapshot_ref: dict,
                    portfolio_state: dict | None = None, scan_filters=None,
                    sector_symbols=None, top_n: int = config.SCAN_TOP_N,
-                   research_scope: dict | None = None) -> dict:
-    """Reuse exact scanner rank/filter rules without SHS or entry supplements."""
+                   research_scope: dict | None = None, swing: bool = False) -> dict:
+    """Prioritize confirmed price structures before research, never approve trades."""
     if (as_of.utcoffset() is None or type(top_n) is not int or not 1 <= top_n <= 1000
             or len(set(universe)) != len(universe)
             or any(symbol not in security_ids for symbol in universe)):
         raise ExecutionContractError("Unbound research frontier")
     ranked, rejected, audit = rank_universe(universe, market_data, scan_filters,
-                                           capture_decisions=True)
+                                           capture_decisions=True, swing=swing)
     held, pending = _held_symbols(portfolio_state)
     selected, reasons = [], {}
     missing = []
@@ -286,8 +286,33 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
 
     for symbol in [*(held or []), *pending]:
         include(symbol, "admitted_holding_or_pending")
-    for row in ranked[:top_n]:
-        include(row["ticker"], "market_rank")
+    if swing:
+        from .short_swing import SWING_POLICY, detect_setup
+        from .indicators import rs_line
+        shapes = {}
+        for row in ranked:
+            symbol = row["ticker"]
+            frame = market_data["stock_ohlcv"][symbol]
+            shape = detect_setup(frame)
+            if shape:
+                shapes[symbol] = shape.template
+            rs = rs_line(frame["Close"], market_data["spy"]["Close"])
+            returns = rs.pct_change(63).dropna()
+            audit[symbol].update(rs63_count=min(len(returns), 252),
+                                 rs63_change=float(returns.iloc[-1]) if len(returns) else None)
+        baseline = [row["ticker"] for row in ranked[:top_n]]
+        # Reserve only the already budgeted number of new research slots.
+        # Holdings and pending orders remain independently protected.
+        order = list(dict.fromkeys([*shapes, *baseline]))
+        prioritized = [s for s in order if s not in selected][:top_n]
+        for symbol in dict.fromkeys([*selected, *prioritized]):
+            if symbol in shapes:
+                include(symbol, "confirmed_setup:" + shapes[symbol])
+            if symbol in baseline:
+                include(symbol, "market_rank")
+    else:
+        for row in ranked[:top_n]:
+            include(row["ticker"], "market_rank")
     sector_gaps = []
     for sector in sector_symbols or []:
         chains = set(SECTOR_TO_CHAINS.get(sector, []))
@@ -310,6 +335,11 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
                                       "benchmark_sha256": value_hash(market_data["spy"]),
                                       "stock_sha256": stock_hashes},
              "not_a_trade_approval": True}
+    if swing:
+        value.update(swing_policy=SWING_POLICY, setup_discovery={
+            "templates": shapes, "added": [s for s in shapes if s in selected and s not in baseline],
+            "displaced": [s for s in baseline if s not in selected],
+            "uncovered": [s for s in shapes if s not in selected]})
     frontier = {**value, "manifest_sha256": value_hash(value)}
     if research_scope is not None:
         from .research_followup import apply_scope
@@ -333,7 +363,7 @@ def verify_frontier(value: dict, market_data: dict, universe: list[str], *,
     expected = build_frontier(market_data, universe, value["security_ids"], as_of=as_of,
         market_snapshot_ref=market_snapshot_ref, portfolio_state=portfolio_state,
         scan_filters=scan_filters, sector_symbols=sector_symbols,
-        top_n=top_n, research_scope=research_scope)
+        top_n=top_n, research_scope=research_scope, swing="swing_policy" in value)
     if normalize(value) != normalize(expected):
         raise ExecutionContractError("Research frontier differs from frozen market facts")
 

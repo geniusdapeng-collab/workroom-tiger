@@ -124,20 +124,43 @@ def verify_paper_execution(run, admission, result, sim):
         # mutating a temporary ledger and without calling a vendor.
         books = SimEngine(str(paper_path))
         histories = _recorded_histories(step_out, lambda ref, role: read(step, ref, role), day)
-        observations = PaperObservations(clock, lambda ticker: histories[ticker])
+        raw = typed_result["raw"]
+        swing = raw.get("swing_policy")
+        if swing:
+            from .short_swing import SWING_POLICY
+            from .swing_workflow import effective_earnings
+            from .intelligence_workflow import restore_frame
+            frozen = output("data.prepare")["value"]["market_data"]
+            if (swing != SWING_POLICY or [c["method"] for c in step_out["io_calls"]] != ["file.read_json"]
+                    or read(step, step_out["io_calls"][0]["output_ref"], "output") != read_json(run, "work/events_calendar.json")
+                    or output("intelligence.frontier")["value"].get("swing_policy") != swing
+                    or any(raw[key] != result["raw"][key] or raw[key] !=
+                           output("report.emit")["value"]["fields"]["raw"][key]
+                           for key in ("swing_policy", "swing_earnings", "swing_equity"))):
+                raise ValueError("Paper strategy does not match the frozen research decision")
+            packets = {**frozen["sector_etfs"], **frozen["stock_ohlcv"]}
+            observations = PaperObservations(clock, lambda ticker:
+                restore_frame(packets[ticker]) if ticker in packets else None)
+        else:
+            if result["raw"].get("swing_policy") or ("intelligence.frontier" in stages and
+                    output("intelligence.frontier")["value"].get("swing_policy")):
+                raise ValueError("Paper strategy was downgraded")
+            observations = PaperObservations(clock, lambda ticker: histories[ticker])
         risk_in = read("layer4.risk", expected_refs["approval_input_ref"], "input")
         observations.earnings_dates = risk_in["calendar"]["earnings"]
         calendar_overlay = read_json(run, "work/events_calendar.json")
         if observations.earnings_dates != {ticker.upper(): value for ticker, value
                                             in calendar_overlay.get("earnings", {}).items()}:
             raise ValueError("Earnings evidence differs from the frozen calendar overlay")
+        if swing:
+            observations.earnings_dates = effective_earnings(observations.earnings_dates, raw)
         paper_result = SimpleNamespace(trade_date=session, provider=typed_result["provider"],
             action=typed_result["action"], picks=[SimpleNamespace(**pick) for pick in picks],
             mrs=SimpleNamespace(**mrs["fields"]) if mrs else None, raw=typed_result["raw"])
         transition = books.step(session, paper_result, None, paper=observations, run_id=run.name,
                                 references=expected_refs, persist=False)
         expected = {"state": books.state, "transition": transition, "bars": observations.selected}
-        if (set(observations.frames) != set(histories)
+        if ((not swing and set(observations.frames) != set(histories))
                 or step_out["value"] != normalize(expected) or sim != books.state
                 or output("paper.persist")["value"]["state"] != sim):
             raise ValueError("Paper state, observations or transition differ on replay")

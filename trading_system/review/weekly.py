@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 
 from .. import config
+from ..stats import closed_stats
 
 logger = logging.getLogger(__name__)
 
@@ -71,28 +72,7 @@ def weekly_checkup(records: list[dict],
     closed = [r for r in records
               if r.get("status") == "closed" and r.get("r") is not None]
     rs = [float(r["r"]) for r in closed]
-    wins = [r for r in rs if r > 0]
-
-    def agg(sub: list[float]) -> dict:
-        if not sub:
-            return {"n": 0, "win_rate": 0.0, "avg_r": 0.0}
-        w = sum(1 for x in sub if x > 0)
-        return {"n": len(sub), "win_rate": round(w / len(sub), 3),
-                "avg_r": round(sum(sub) / len(sub), 3)}
-
-    by_template: dict[str, list[float]] = {}
-    for r in closed:
-        by_template.setdefault(r.get("template") or "无", []).append(float(r["r"]))
-
-    stats = {
-        "closed": len(rs),
-        "win_rate": round(len(wins) / len(rs), 3) if rs else 0.0,
-        "expectancy_r": round(sum(rs) / len(rs), 3) if rs else 0.0,
-        "total_r": round(sum(rs), 2),
-        "last20": agg(rs[-20:]),
-        "last50": agg(rs[-50:]),
-        "by_template": {k: agg(v) for k, v in sorted(by_template.items())},
-    }
+    stats = closed_stats(closed)
     verdict, reasons = verdict_of(stats)
 
     # 校准层联动：样本状态 n/50 如实带进体检结论（校准口径不变，只引用）

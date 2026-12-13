@@ -1,4 +1,7 @@
-"""回测引擎 — 无未来函数的信号回放 + 交易仿真 + 真实滚动 WFA。
+"""隔离纸面回放与历史数值研究。
+
+run_paper_replay 只接收事前已核验的审批和逐日行情，直接使用纸面账的
+成交、组合限额与退出引擎。它不获取今天的资料，也不会改写线上账户。
 
 三层结构：
   1. collect_day_frames()  重型一遍（与闸门参数无关，只算一次）：
@@ -7,8 +10,7 @@
   2. run_backtest()        轻型回放：按 GateParams 闸门过滤 DayFrame →
      交易仿真（次日开盘入场 / 止损 / 2R 盈利保护 / 时间止损）→
      交易层 + 组合层指标（胜率 / 期望值 / 利润因子 / 夏普 / 最大回撤）。
-  3. run_wfa()             真实滚动 Walk-Forward：折内选参、折外验证，
-     汇总样本外表现 + DSR 多重检验校正，产出参数推荐。
+  3. run_wfa()             折内选参、折外验证，披露 DSR 与收益序列。
 
 无未来函数保证：
   - 第 t 日全部评分只使用 ≤ t 的数据（Agent 输入为 iloc[i-W:i+1] 切片，
@@ -16,15 +18,18 @@
   - 入场在信号日【次日开盘】，止损/保护/时间止损逐日向后仿真；
   - 止损优先于盈利保护判定（保守假设，避免日内路径乐观偏差）。
 
-期权维度说明：历史期权链不可回溯，回测中期权组件走中性 5 分
-（与实盘初期一致），实盘期权分位通过 journal 逐日积累后生效。
+旧网格缺少历史情报、事件、期权链和模型审批。期权分缺失时由评分器
+剔除后归一化。日线数值实验不能替代逐日审批回放，不能自动发布新参数。
 """
 
 from __future__ import annotations
 
 import logging
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -32,16 +37,86 @@ import pandas as pd
 from . import config
 from .agents import ChainCycleAgent, MRSAgent, SectorAgent, TSSAgent
 from .agents.chain_cycle_agent import chain_bonus
-from .agents.risk_manager_agent import RiskManagerAgent
 from .chains import CHAINS, chain_of
+from .data_models import PipelineResult
 from .stats import (
-    annualized_sharpe, deflated_sharpe_ratio, kurtosis, max_drawdown, skewness,
+    annualized_sharpe, closed_stats, deflated_sharpe_ratio, kurtosis, max_drawdown, skewness,
 )
 
 logger = logging.getLogger(__name__)
 
 _SLICE = 310          # 喂给 Agent 的切片长度（≥252 最长窗口，保真）
 _MIN_HISTORY = int(config.SCAN_MIN_HISTORY_DAYS * 0.6)   # 与扫描器一致 156
+
+
+@dataclass(frozen=True)
+class PaperFrame:
+    """One verified decision and its own as-of market and approval evidence."""
+    run_id: str
+    admitted_at: datetime
+    result: PipelineResult
+    market: dict[str, pd.DataFrame]
+    references: dict
+    earnings: dict[str, str] = field(default_factory=dict)
+
+
+def run_paper_replay(frames: list[PaperFrame], *, initial_cash: float = 100_000.0) -> dict:
+    """Replay verified approvals, never infer approval or a fill from a price.
+
+    Each call owns a separate USD account. Inputs must have passed their original
+    evidence verifier. No archive lookup or publisher is available to this path.
+    Missing sessions do not create substitute signals or extend a ticket's life.
+    """
+    from .paper_ledger import PaperObservations, project_journal
+    from .short_swing import SWING_POLICY
+    from .simulator import SimEngine
+
+    if (type(initial_cash) not in (int, float)
+            or not math.isfinite(initial_cash) or initial_cash <= 0):
+        raise ValueError("Replay requires finite positive USD capital")
+    book = SimEngine.in_memory({"started": None, "initial_cash": initial_cash,
+                                "account_currency": "USD", "cash": initial_cash,
+                                "positions": [], "pending": [], "closed": [],
+                                "equity_curve": [], "ops_log": []})
+    previous, seen, transitions = None, set(), []
+    for frame in frames:
+        result = frame.result
+        day = date.fromisoformat(result.trade_date)
+        if (frame.admitted_at.utcoffset() is None
+                or frame.admitted_at.astimezone(ZoneInfo("America/New_York")).date() != day
+                or previous is not None and frame.admitted_at <= previous
+                or not frame.run_id or frame.run_id in seen):
+            raise ValueError("Ambiguous replay clock or run identity")
+        if (result.raw.get("paper_execution_budgeted") is not True
+                or result.raw.get("swing_policy") not in (None, SWING_POLICY)
+                or any(not frame.references.get(key)
+                       for key in ("approval_ref", "market_ref", "decision_ref"))):
+            raise ValueError("Missing approval evidence or unsupported paper policy")
+        paper = PaperObservations(frame.admitted_at, frame.market.get)
+        observed = result.raw.get("swing_earnings", {})
+        paper.earnings_dates = {**{t: row["date"] for t, row in observed.items()}, **frame.earnings}
+        if any(date.fromisoformat(day_str).isoformat() != day_str
+               for day_str in paper.earnings_dates.values()):
+            raise ValueError("Invalid replay calendar")
+        if result.raw.get("swing_policy"):
+            for pick in result.picks:
+                setup = result.raw["pick_rationale"][pick.ticker]["entry_setup"]
+                if (date.fromisoformat(setup["confirmation_date"]) != paper.completed_session
+                        or paper.earnings_dates.get(pick.ticker) != setup["earnings_date"]):
+                    raise ValueError("Stale setup or unbound earnings date in replay")
+        transition = book.step(day.isoformat(), result, None, paper=paper,
+                               run_id=frame.run_id, references=deepcopy(frame.references), persist=False)
+        transitions.append(transition)
+        seen.add(frame.run_id)
+        previous = frame.admitted_at
+    journal = project_journal([], book.state) if frames else []
+    return {"account": book.state, "journal": journal, "transitions": transitions,
+            "stats": book.stats(), "realized": closed_stats(
+                [row for row in journal if row["status"] == "closed"]),
+            "open": len(book.state["positions"]), "pending": len(book.state["pending"]),
+            "void": sum(row["status"] == "void" for row in journal),
+            "missing": [e for e in book.state.get("paper_events", [])
+                        if e.get("reason") == "BAR_UNAVAILABLE"]}
 
 
 # ============================================================
@@ -64,6 +139,7 @@ class GateParams:
     profit_protect_r: float = config.PROFIT_PROTECT_R
     cost_bps: float = config.COST_BPS    # v6.0：交易成本（净口径回测/调参）
     use_ics: bool = True                 # False → 产业链加成消融
+    settlement_days: int = 0             # 折尾共用的结算区，至少覆盖 1 日延迟 + 持有期 - 1
 
 
 @dataclass
@@ -250,7 +326,7 @@ def _frame_cache_path(provider_name: str, universe: list[str], days: int,
     from pathlib import Path
     key = hashlib.md5("|".join(sorted(universe)).encode()).hexdigest()[:10]
     today = pd.Timestamp.today().strftime("%Y%m%d")
-    return Path(config.CACHE_DIR) / f"frames_{provider_name}_{key}_{days}_{signal_days}_{top_n}_{today}.pkl"
+    return Path(config.CACHE_DIR) / f"frames_price_v2_{provider_name}_{key}_{days}_{signal_days}_{top_n}_{today}.pkl"
 
 
 def collect_day_frames(provider, universe: list[str], days: int = 460,
@@ -272,8 +348,8 @@ def collect_day_frames(provider, universe: list[str], days: int = 460,
                 frames, panel = pickle.load(f)
             logger.info("命中帧缓存: %s（%d 帧）", cache_path, len(frames))
             return frames, panel, {"spy": None, "stock_data": None}
-        except Exception:
-            pass
+        except (OSError, EOFError, ValueError, TypeError, AttributeError, pickle.UnpicklingError) as exc:
+            logger.warning("帧缓存无效，重新生成（%s）", type(exc).__name__)
 
     bt = _BtProvider(provider)
     spy = provider.ohlcv(config.BENCHMARK, days=days)
@@ -281,7 +357,8 @@ def collect_day_frames(provider, universe: list[str], days: int = 460,
     vix = provider.vix(days=days)
     try:
         vix9d = provider.vix9d(days=days)
-    except Exception:
+    except Exception as exc:
+        logger.warning("短期波动率缺失，剔除该项（%s）", type(exc).__name__)
         vix9d = None
     sector_etfs = _batch_with_fallback(provider, config.SECTOR_ETFS, days)
 
@@ -302,7 +379,6 @@ def collect_day_frames(provider, universe: list[str], days: int = 460,
     sector_agent = SectorAgent(bt)
     chain_agent = ChainCycleAgent(bt)
     tss_agent = TSSAgent(bt)
-    stop_extract = RiskManagerAgent._stop_price
 
     n_days = len(panel.dates)
     start_i = max(_MIN_HISTORY + 100, n_days - signal_days)
@@ -311,8 +387,6 @@ def collect_day_frames(provider, universe: list[str], days: int = 460,
     for i in range(start_i, n_days):
         date = panel.dates[i]
         all_rows = panel.scan_day(i)
-        if not all_rows:
-            continue
 
         # ---- 当日切片 market_data（只含 ≤t 数据；先跑市场/板块/产业链）----
         sliced_chain = {t: stock_data[t][stock_data[t].index <= date].tail(_SLICE)
@@ -359,7 +433,7 @@ def collect_day_frames(provider, universe: list[str], days: int = 460,
                     chosen.add(row["ticker"])
                     boost += 1
 
-        # ---- TSS（真实评分，期权中性）----
+        # ---- TSS（真实评分，历史期权缺失）----
         snaps: list[CandidateSnap] = []
         from .data_models import StockCandidate
         for row in cand_rows:
@@ -382,7 +456,7 @@ def collect_day_frames(provider, universe: list[str], days: int = 460,
                 ticker=t, tss_raw=c.tss, bonus=bonus, c_liq=c.c_liq,
                 sector_etf=etf, chain_id=cid or "", chain_hot=bool(ch and ch.hot),
                 template=c.entry_template, entry_ref=row["price"],
-                stop=stop_extract(c),
+                stop=c.stop_price,
             ))
 
         frames.append(DayFrame(
@@ -431,24 +505,28 @@ class Trade:
 
 
 def _simulate_trade(panel: _Panel, col: int, i_sig: int, stop0: float,
-                    params: GateParams) -> tuple[int, int, float, float, float, dict] | None:
+                    params: GateParams, *, end_i: int | None = None
+                    ) -> tuple[int, int, float, float, float, dict] | None:
     """从信号次日开盘仿真到止损/保护/时间止损。
 
     v6.0：出场判定统一调用 exit_engine.simulate_trade（与 journal 结算同一实现，
     含 COST_BPS 交易成本净口径）；本函数额外维护组合日收益贡献序列。
 
     返回 (entry_i, exit_i, entry_raw, exit_price_net, r_net, day_returns) 或 None。
+    exit_i=-1 仅表示未平仓，永不计入胜率。传入研究边界时只能在下一根开盘成交。
+    省略边界的旧接口只用于复核允许延迟的旧实验。
     """
     from .exit_engine import cost_adj_buy, simulate_trade
 
-    o, h, l_, c = (panel.open.values[:, col], panel.high.values[:, col],
-                   panel.low.values[:, col], panel.close.values[:, col])
-    n = len(panel.dates)
+    n = len(panel.dates) if end_i is None else end_i + 1
+    o, h, l_, c = (series.iloc[:n, col].to_numpy()
+                   for series in (panel.open, panel.high, panel.low, panel.close))
 
-    # 入场：信号日后第一个有效交易日开盘（最多等 3 日）
+    # 最长等三天只为复核历史实验保留。新实验不得替换指定开盘。
     entry_i, entry_raw = -1, float("nan")
-    for j in range(i_sig + 1, min(i_sig + 4, n)):
-        if not math.isnan(o[j]):
+    limit = i_sig + (4 if end_i is None else 2)
+    for j in range(i_sig + 1, min(limit, n)):
+        if math.isfinite(o[j]):
             entry_i, entry_raw = j, float(o[j])
             break
     if entry_i < 0 or entry_raw <= stop0:
@@ -460,24 +538,18 @@ def _simulate_trade(panel: _Panel, col: int, i_sig: int, stop0: float,
                          cost_bps=params.cost_bps)
     if res is None or res.void:
         return None
-    if res.exit_i >= 0:
-        exit_i, exit_price_net = res.exit_i, res.exit_price
-    else:
-        # 数据耗尽未出场：引擎的 exit_price 是未扣成本的最新收盘，
-        # 这里统一为净价，保证 r 与 exit_price 严格自洽
-        from .exit_engine import cost_adj_sell
-        exit_i = min(entry_i + params.time_stop - 1, n - 1)
-        exit_price_net = cost_adj_sell(res.exit_price, params.cost_bps)
+    exit_i = res.exit_i
+    exit_price_net = res.exit_price if exit_i >= 0 else float("nan")
 
     # 组合日收益贡献（净口径：入场按含成本价）
     entry_net = cost_adj_buy(entry_raw, params.cost_bps)
     day_ret: dict[int, float] = {}
     prev = entry_net
-    for j in range(entry_i, exit_i + 1):
+    for j in range(entry_i, exit_i + 1 if exit_i >= 0 else n):
         cj = float(c[j])
         if math.isnan(cj):
             continue                                   # 停牌日：持仓不动
-        if j == exit_i and res.exit_i >= 0:
+        if j == exit_i:
             day_ret[j] = res.exit_price / prev - 1.0
         else:
             day_ret[j] = cj / prev - 1.0
@@ -491,7 +563,7 @@ def _gate_day(frame: DayFrame, params: GateParams) -> list[tuple[CandidateSnap, 
     返回 [(snap, mode, tos)]。"""
     from .gate import main_pool_eligible, pass_gates, sub_pool_eligible
 
-    if frame.mrs_star < params.mrs_block:
+    if not math.isfinite(frame.mrs_star) or frame.mrs_star < params.mrs_block:
         return []
     # 主线/次主线池（参数化阈值，最多 2 条主线；广度缺失不得进主线池）
     by_shs = sorted(frame.sectors, key=lambda s: s.shs, reverse=True)
@@ -507,6 +579,11 @@ def _gate_day(frame: DayFrame, params: GateParams) -> list[tuple[CandidateSnap, 
 
     out = []
     for snap in frame.candidates:
+        if (snap.template not in ("A", "B", "C")
+                or not all(math.isfinite(v) for v in (snap.tss_raw, snap.bonus, snap.c_liq,
+                                                       snap.entry_ref, snap.stop))
+                or not 0 < snap.stop < snap.entry_ref):
+            continue
         tss_final = min(10.0, snap.tss_raw * (snap.bonus if params.use_ics else 1.0))
         shs = shs_map.get(snap.sector_etf, config.NEUTRAL_SCORE) if snap.sector_etf else config.NEUTRAL_SCORE
         decision = pass_gates(
@@ -526,76 +603,135 @@ def _gate_day(frame: DayFrame, params: GateParams) -> list[tuple[CandidateSnap, 
 
 def run_backtest(frames: list[DayFrame], panel: _Panel,
                  params: GateParams | None = None) -> dict:
-    """闸门回放 + 交易仿真 + 指标汇总。"""
+    """Price-only legacy experiment, censored at the last supplied frame.
+
+    The last sessions are exclusively for settlement, even if a later
+    signal would have stopped out before the cutoff. This avoids selecting
+    short-lived trades conditional on knowing how they ended.
+    """
+    from .activity import risk_groups
+    from .exit_engine import cost_adj_buy
+
     params = params or GateParams()
+    if (type(params.time_stop) is not int or params.time_stop < 1
+            or type(params.settlement_days) is not int or params.settlement_days < 0
+            or type(params.max_picks) is not int or params.max_picks < 1
+            or not 0 <= params.cost_bps < 10_000 or not 0 < params.light_size <= 1):
+        raise ValueError("Invalid replay window, size or cost")
+    horizon = max(params.time_stop, params.settlement_days)
     col_of = {t: j for j, t in enumerate(panel.tickers)}
     date_i = {d: i for i, d in enumerate(panel.dates)}
+    if (not panel.dates.is_unique or not panel.dates.is_monotonic_increasing
+            or any(f.date not in date_i for f in frames)
+            or any(a.date >= b.date for a, b in zip(frames, frames[1:]))):
+        raise ValueError("Replay frames must be ordered unique panel dates")
+    start = date_i[frames[0].date] if frames else 0
+    end = date_i[frames[-1].date] if frames else -1
+    signals = {date_i[f.date]: f for f in frames if date_i[f.date] + horizon <= end}
 
     trades: list[Trade] = []
-    open_until: list[int] = []        # 未平仓交易的 exit_i（并发控制）
-
-    for frame in frames:
-        i_sig = date_i.get(frame.date)
-        if i_sig is None:
-            continue
-        open_until = [x for x in open_until if x >= i_sig]
-        slots = params.max_picks - len(open_until)
-        if slots <= 0:
-            continue
-        for snap, mode, tos in _gate_day(frame, params)[:slots]:
-            col = col_of.get(snap.ticker)
-            if col is None or snap.stop >= snap.entry_ref:
+    # Freeze the selected names before observing the opening. A failed open
+    # is never replaced using hindsight. Hold the actual units between closes.
+    held, orders = {}, []
+    initial = cash = nav = 100_000.0
+    equity, port_ret = [1.0], []
+    unavailable = set()
+    for i in range(start, end + 1):
+        for snap, mode, quantity, limit, groups, cap in orders:
+            opening = {t: float(panel.open[t].iat[i]) for t in held}
+            if not all(math.isfinite(x) and x > 0 for x in opening.values()):
                 continue
-            sim = _simulate_trade(panel, col, i_sig, snap.stop, params)
+            gross = sum(opening[t] * pos["qty"] for t, pos in held.items())
+            base = gross + cash
+            sim = _simulate_trade(panel, col_of[snap.ticker], i - 1, snap.stop, params, end_i=end)
             if sim is None:
                 continue
             entry_i, exit_i, entry, exit_price, r_net, day_ret = sim
-            size_ratio = 1.0 if mode == "标准做多" else params.light_size
-            risk_pct = (entry - snap.stop) / entry
-            weight = min(config.RISK_R_PCT / risk_pct,
-                         config.MAX_SINGLE_POSITION_PCT) * size_ratio
-            trades.append(Trade(
-                signal_date=str(frame.date.date()),
-                entry_date=str(panel.dates[entry_i].date()),
-                exit_date=str(panel.dates[exit_i].date()),
-                ticker=snap.ticker, template=snap.template or "无", mode=mode,
-                entry=round(entry, 2), stop0=round(snap.stop, 2),
-                exit_price=round(exit_price, 2),
-                r=round(r_net, 3),
-                weight=round(weight, 4), entry_i=entry_i, exit_i=exit_i,
-                day_returns=day_ret,
-            ))
-            open_until.append(exit_i)
+            unit = cost_adj_buy(entry, params.cost_bps)
+            risk = unit - snap.stop
+            used = max(sum(pos["risk"] for pos in held.values() if group in pos["groups"])
+                       for group in groups)
+            ratio = 1.0 if mode == "标准做多" else params.light_size
+            shares = min(quantity, int(min(limit, base * config.RISK_R_PCT * ratio) / risk),
+                         int((base * config.MAX_CHAIN_RISK_PCT - used) / risk),
+                         int(min(cash, base * config.MAX_SINGLE_POSITION_PCT, cap * base - gross) / unit))
+            if shares <= 0:
+                continue
+            cash -= shares * unit
+            trade = Trade(signal_date=str(panel.dates[i - 1].date()),
+                          entry_date=str(panel.dates[entry_i].date()),
+                          exit_date=str(panel.dates[exit_i].date()) if exit_i >= 0 else "",
+                          ticker=snap.ticker, template=snap.template, mode=mode, entry=entry,
+                          stop0=snap.stop, exit_price=exit_price, r=r_net,
+                          weight=shares * unit / base, entry_i=entry_i,
+                          exit_i=exit_i, day_returns=day_ret)
+            held[snap.ticker] = {"trade": trade, "qty": shares, "mark": unit,
+                                 "risk": risk * shares, "groups": groups}
 
-    # ---- 组合日收益 ----
-    frame_dates = {f.date for f in frames}
-    port_ret = []
-    for i, d in enumerate(panel.dates):
-        if d not in frame_dates:
+        for ticker, pos in list(held.items()):
+            trade = pos["trade"]
+            if i not in trade.day_returns:
+                unavailable.add((ticker, i))
+            if i == trade.exit_i:
+                cash += trade.exit_price * pos["qty"]
+                trades.append(trade)
+                del held[ticker]
+            elif i in trade.day_returns:
+                pos["mark"] = float(panel.close[ticker].iat[i])
+        gross = sum(pos["qty"] * pos["mark"] for pos in held.values())
+        port_ret.append((cash + gross) / nav - 1)
+        nav = cash + gross
+        equity.append(nav / initial)
+
+        orders = []
+        if i not in signals or any(t == i for _, t in unavailable):
             continue
-        r_day = 0.0
-        for t in trades:
-            if t.entry_i <= i <= t.exit_i:
-                r_day += t.weight * t.day_returns.get(i, 0.0)
-        port_ret.append(r_day)
+        frame = signals[i]
+        cap = MRSAgent._position_cap(frame.mrs_star)[1]
+        reserved = {t: (p["risk"], p["groups"]) for t, p in held.items()}
+        for snap, mode, _ in _gate_day(frame, params):
+            if len(reserved) >= params.max_picks:
+                break
+            if snap.ticker not in col_of or snap.ticker in reserved:
+                continue
+            ratio = 1.0 if mode == "标准做多" else params.light_size
+            unit = cost_adj_buy(snap.entry_ref, params.cost_bps)
+            risk = unit - snap.stop
+            groups = risk_groups(snap.ticker, snap.chain_id, snap.sector_etf)
+            used = max(sum(amount for amount, keys in reserved.values() if group in keys)
+                       for group in groups)
+            shares = min(int(min(nav * config.RISK_R_PCT * ratio,
+                                 nav * config.MAX_CHAIN_RISK_PCT - used) / risk),
+                         int(min(nav * config.MAX_SINGLE_POSITION_PCT, cap * nav - gross) / unit))
+            if shares > 0:
+                gross += shares * unit
+                reserved[snap.ticker] = (shares * risk, groups)
+                orders.append((snap, mode, shares, shares * risk, groups, cap))
 
     rs = [t.r for t in trades]
     wins = [r for r in rs if r > 0]
-    losses = [r for r in rs if r <= 0]
-    equity = list(np.cumprod([1 + r for r in port_ret])) if port_ret else [1.0]
+    loss_total = -math.fsum(r for r in rs if r < 0)
     by_template: dict[str, list[float]] = {}
     for t in trades:
         by_template.setdefault(t.template, []).append(t.r)
 
     return {
         "params": params,
-        "n_days": len(frames),
+        "basis": "historical_price_grid",
+        "n_days": len(port_ret),
+        "settlement_days": horizon,
+        "purged_frames": len(frames) - len(signals),
+        "open_tickers": sorted(held),
+        "unavailable": sorted(unavailable),
+        "complete": not (held or unavailable),
         "n_trades": len(trades),
         "trades": trades,
+        "realized_win_rate": len(wins) / len(rs) if rs else None,
+        # Retain the old numeric field for existing price-grid callers.
         "win_rate": round(len(wins) / len(rs), 4) if rs else 0.0,
         "avg_r": round(float(np.mean(rs)), 3) if rs else 0.0,
         "expectancy_r": round(float(np.mean(rs)), 3) if rs else 0.0,
-        "profit_factor": round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) != 0 else (float("inf") if wins else 0.0),
+        "profit_factor": round(math.fsum(wins) / loss_total, 2) if loss_total else None,
         "total_r": round(sum(rs), 2),
         "port_total_return": round(equity[-1] - 1, 4),
         "port_sharpe": round(annualized_sharpe(port_ret), 2),
@@ -622,6 +758,9 @@ DEFAULT_GRID: list[dict] = [
 def make_folds(frames: list[DayFrame], train: int = 126, test: int = 63,
                step: int = 63) -> list[tuple[list[DayFrame], list[DayFrame]]]:
     """滚动窗口折（非锚定）：[train 126d][test 63d]，每次前移 63d。"""
+    if (any(type(n) is not int or n < 1 for n in (train, test, step)) or step < test
+            or any(a.date >= b.date for a, b in zip(frames, frames[1:]))):
+        raise ValueError("WFA requires ordered unique frames and disjoint positive test windows")
     folds = []
     i = 0
     while i + train + test <= len(frames):
@@ -638,7 +777,14 @@ def run_wfa(frames: list[DayFrame], panel: _Panel,
 
     返回 {folds, oos_aggregate, dsr, recommended_params, grid_size, detail}。
     """
-    grid = grid or DEFAULT_GRID
+    grid = DEFAULT_GRID if grid is None else grid
+    if not grid or type(min_trades) is not int or min_trades < 1:
+        raise ValueError("WFA needs a nonempty grid and a positive trade minimum")
+    # The full study including the fallback must use the same signal cutoff.
+    defaults = GateParams()
+    horizon = max([defaults.time_stop] + [
+        max(g.get("time_stop", defaults.time_stop), g.get("settlement_days", 0)) for g in grid])
+    defaults.settlement_days = horizon
     folds = make_folds(frames, train, test, step)
     if not folds:
         return {"error": f"信号日不足（{len(frames)} < {train + test}），无法 WFA"}
@@ -646,16 +792,17 @@ def run_wfa(frames: list[DayFrame], panel: _Panel,
     fold_rows = []
     oos_returns: list[float] = []
     oos_trade_rs: list[float] = []
-    chosen: list[dict] = []
     trial_srs: list[float] = []
 
     for fi, (train_frames, test_frames) in enumerate(folds):
-        best_params, best_sr, best_row = None, -9.0, None
+        best_params, best_sr, best_row = None, -math.inf, None
         for g in grid:
-            p = replace(GateParams(), **g)
+            p = replace(defaults, **{**g, "settlement_days": horizon})
             res = run_backtest(train_frames, panel, p)
-            sr = res["port_sharpe"] if res["n_trades"] >= min_trades else -9.0
-            trial_srs.append(sr if sr > -9 else 0.0)
+            sr = annualized_sharpe(res["port_returns"])
+            trial_srs.append(sr)
+            if res["n_trades"] < min_trades or not res.get("complete", True):
+                continue
             if sr > best_sr or (sr == best_sr and best_row is not None
                                 and res["expectancy_r"] > best_row["expectancy_r"]):
                 best_params, best_sr, best_row = g, sr, res
@@ -665,12 +812,12 @@ def run_wfa(frames: list[DayFrame], panel: _Panel,
         fold_fallback = best_params is None
         if fold_fallback:
             best_params, best_sr = {}, None
-            logger.warning("WFA fold %d: 样本内全部网格组合交易数不足 %d，"
+            logger.warning("WFA fold %d: 无完整且交易数达到 %d 的训练组合，"
                            "回退默认参数（已披露）", fi + 1, min_trades)
-        oos = run_backtest(test_frames, panel, replace(GateParams(), **best_params))
+        oos = run_backtest(test_frames, panel,
+                           replace(defaults, **{**best_params, "settlement_days": horizon}))
         oos_returns.extend(oos["port_returns"])
         oos_trade_rs.extend([t.r for t in oos["trades"]])
-        chosen.append(best_params)
         fold_rows.append({
             "fold": fi + 1,
             "train": f"{train_frames[0].date.date()}~{train_frames[-1].date.date()}",
@@ -679,8 +826,11 @@ def run_wfa(frames: list[DayFrame], panel: _Panel,
             "is_trades": best_row["n_trades"] if best_row else 0,
             "is_expectancy": best_row["expectancy_r"] if best_row else None,
             "is_fallback_default": fold_fallback,
-            "oos_trades": oos["n_trades"], "oos_win_rate": oos["win_rate"],
-            "oos_expectancy": oos["expectancy_r"], "oos_sharpe": oos["port_sharpe"],
+            "settlement_days": horizon, "oos_complete": oos.get("complete", True),
+            "oos_trades": oos["n_trades"],
+            "oos_win_rate": oos["win_rate"] if oos["n_trades"] else None,
+            "oos_expectancy": oos["expectancy_r"] if oos["n_trades"] else None,
+            "oos_sharpe": oos["port_sharpe"],
             "oos_max_dd": oos["port_max_dd"],
         })
         logger.info("WFA fold %d: IS %s (SR=%s, %d笔%s) → OOS 胜率%.1f%% 期望%.2fR",
@@ -692,8 +842,8 @@ def run_wfa(frames: list[DayFrame], panel: _Panel,
     # ---- OOS 汇总 ----
     n = len(oos_trade_rs)
     wins = [r for r in oos_trade_rs if r > 0]
-    losses = [r for r in oos_trade_rs if r <= 0]
-    equity = list(np.cumprod([1 + r for r in oos_returns])) if oos_returns else [1.0]
+    loss_total = -math.fsum(r for r in oos_trade_rs if r < 0)
+    equity = [1.0, *np.cumprod([1 + r for r in oos_returns])]
     oos_sharpe = annualized_sharpe(oos_returns)
     # v5.4 修复 DSR 量纲错误：PSR/DSR 要求 SR̂ 与 T 同频。旧代码把【年化】夏普
     # （已乘 √252）配【日频】T 与偏度峰度，z 值被高估约 √252≈16 倍，DSR 几乎
@@ -715,38 +865,35 @@ def run_wfa(frames: list[DayFrame], panel: _Panel,
     )
     oos_agg = {
         "trades": n,
-        "win_rate": round(len(wins) / n, 4) if n else 0.0,
-        "expectancy_r": round(float(np.mean(oos_trade_rs)), 3) if n else 0.0,
-        "profit_factor": round(sum(wins) / abs(sum(losses)), 2)
-            if losses and sum(losses) != 0 else (float("inf") if wins else 0.0),
+        "complete": all(row["oos_complete"] for row in fold_rows),
+        "win_rate": round(len(wins) / n, 4) if n else None,
+        "expectancy_r": round(float(np.mean(oos_trade_rs)), 3) if n else None,
+        # Monthly proposals use strict JSON, even for rejected runs. No loss
+        # denominator means no ratio, in line with the paper journal.
+        "profit_factor": round(math.fsum(wins) / loss_total, 2) if loss_total else None,
         "sharpe": round(oos_sharpe, 2),
         "max_dd": round(max_drawdown(equity), 4),
     }
 
-    # ---- 参数推荐：被选折中 OOS 期望最高者；OOS 期望 ≤0 则保守回退默认 ----
-    rec = dict(chosen[-1]) if chosen else {}
-    scored: dict[str, list[float]] = {}
-    for row in fold_rows:
-        key = str(sorted(row["is_params"].items()))
-        scored.setdefault(key, []).append(row["oos_expectancy"])
-    if scored:
-        best_key = max(scored, key=lambda k: (sum(scored[k]) / len(scored[k])))
-        rec = dict(eval(best_key))
-    if oos_agg["expectancy_r"] <= 0 or dsr < 0.5:
-        rec = {}                                 # 样本外不显著 → 不覆盖默认
+    # The final test fold is never consulted again to choose parameters.
+    # This legacy grid lacks the approvals required for the paper strategy.
+    if not n or not oos_agg["complete"]:
+        dsr = 0.0
 
     return {
         "folds": fold_rows,
         "n_folds": len(folds),
         "grid_size": len(grid),
         "oos_aggregate": oos_agg,
+        "oos_returns": oos_returns,
+        "last_train_params": dict(fold_rows[-1]["is_params"]),
         "dsr": round(dsr, 4),
-        "dsr_note": (f"DSR={dsr:.3f}（N={len(grid)}×{len(folds)}={len(grid) * len(folds)} 次试验校正）"
+        "dsr_note": "无完整的样本外结算，DSR 不可判定" if not n or not oos_agg["complete"] else (
+                     f"DSR={dsr:.3f}（N={len(grid)}×{len(folds)}={len(grid) * len(folds)} 次试验校正）"
                      + (" ≥0.95 统计显著" if dsr >= 0.95 else
                         " 0.5~0.95 弱显著" if dsr >= 0.5 else " <0.5 不显著，建议保持默认参数")),
-        "recommended_params": rec,
-        "recommended_note": ("样本外期望为正且通过校正 → 写入 tuned_params.json"
-                             if rec else "样本外不显著 → 保持理论默认参数"),
+        "recommended_params": {},
+        "recommended_note": "历史价格研究只披露训练参数，样本外不再选参，不写入自动生效配置。",
     }
 
 

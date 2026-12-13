@@ -114,8 +114,12 @@ async function fixture(t, { scenario, previous = true, oldLink = true }) {
     let script = await readFile(join(DEPLOY, name), 'utf8');
     script = script.replace('[[ "$EUID" != 0 || "$#" != 4 ]]', '[[ "$#" != 4 ]]').replace('[[ "$EUID" == 0 ]]', 'true');
     const managed = ['/opt/tiger-pnl', '/etc/tiger-pnl', '/etc/systemd/system', '/etc/nginx', '/etc/letsencrypt', '/var/lib/tiger-pnl', '/var/backups/tiger-pnl', '/run/lock'];
-    for (const prefix of managed) script = script.replaceAll(prefix, `${root}${prefix}`);
-    script = script.replaceAll('/usr/bin/flock', `${root}/bin/flock`);
+    // Expand the private fixture root at runtime without splitting spaces in TMPDIR.
+    // This applies only to the rewritten fixture, including originally bare paths.
+    const fixtureRoot = '${TIGER_DEPLOY_FIXTURE_ROOT}';
+    script = script.replace('set -euo pipefail', "set -euo pipefail\nIFS=$'\\n\\t'");
+    for (const prefix of managed) script = script.replaceAll(prefix, `${fixtureRoot}${prefix}`);
+    script = script.replaceAll('/usr/bin/flock', `${fixtureRoot}/bin/flock`);
     const executable = join(root, `isolated-${name}`); await writeFile(executable, script);
     // The isolated Python command harness can exceed 15s on a busy Mac. Keep
     // a bounded process deadline without weakening any rollback assertions.

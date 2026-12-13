@@ -395,11 +395,26 @@ test('narrow-screen chart has a bounded SVG viewBox and accessible textual facts
   for (const region of view.all('.table-scroll')) { assert.equal(region.getAttribute('role'), 'region'); assert.equal(region.tabIndex, 0); assert.ok(region.getAttribute('aria-label')); }
 });
 
-test('the static no-script fallback keeps native whitepaper reading and download reachable outside hidden tabs', () => {
-  const document = testDocument(html, 390); const fallback = document.querySelector('noscript');
-  assert.ok(fallback); assert.equal(fallback.closest('[hidden]'), null);
-  const links = fallback.querySelectorAll('a').filter(link => link.getAttribute('href') === '/whitepaper/tiger-trading-20260730.pdf');
-  assert.equal(links.length, 2);
-  assert.ok(links.some(link => !link.hasAttribute('download')));
-  assert.ok(links.some(link => link.getAttribute('download') === 'Tiger-Trading-Whitepaper-20260730.pdf'));
+test('the method panel and no-script fallback offer the same current whitepaper even if the dashboard fails', async () => {
+  for (const width of [390, 1440]) {
+    const view = await page({ httpStatus: 503 }, { width, hash: '#whitepaper' });
+    const card = view.byId('whitepaper');
+    const fallback = view.document.querySelector('noscript');
+    assert.equal(view.byId('connection-notice').hidden, false);
+    assert.match(card.textContent, /TigerBot 美股短线交易白皮书/);
+    assert.match(card.textContent, /2026 年 12 月 12 日版 · 32 页 · 0.85 MB/);
+    assert.equal(view.byId('method').querySelector('a').href, '#whitepaper');
+    assert.match(view.byId('main-panel-method').textContent, /D3.*D5.*D15.*独立研究/);
+    assert.match(card.textContent, /Tiger 美股公开情报研究 v2/);
+    for (const section of [card, fallback]) {
+      assert.ok(section);
+      assert.equal(section.closest('[hidden]'), null);
+      const links = section.querySelectorAll('a');
+      assert.equal(links.length, 2);
+      assert.ok(links.every(link => link.href === '/whitepaper/tiger-trading-20261212.pdf'));
+      assert.ok(links.some(link => !link.hasAttribute('download') && link.getAttribute('target') === '_blank'
+        && link.getAttribute('rel') === 'noopener noreferrer'));
+      assert.ok(links.some(link => link.getAttribute('download') === 'Tiger-Trading-Whitepaper-20261212.pdf'));
+    }
+  }
 });

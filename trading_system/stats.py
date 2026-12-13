@@ -18,6 +18,44 @@ _NORM = NormalDist()
 _EULER_GAMMA = 0.5772156649015329
 
 
+def net_outcome(record: dict) -> float:
+    """Use booked dollars to classify even when the old displayed R was zero."""
+    if record.get("pnl_usd") is not None:
+        value = record["pnl_usd"]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError("Invalid settlement amount")
+        return value
+    if type(record.get("win")) is bool and record["win"]:
+        return 1.0
+    return float(record["r"])
+
+
+def closed_stats(closed: list[dict]) -> dict:
+    """Realized outcomes in exit order. Keep net R independent of win classification."""
+    ordered = sorted(closed, key=lambda row: row.get("exit_date") or "")
+    by_template, by_policy = {}, {}
+    for row in ordered:
+        by_template.setdefault(row.get("template") or "无", []).append(row)
+        by_policy.setdefault(row.get("swing_policy") or "legacy", []).append(row)
+
+    def aggregate(rows):
+        n = len(rows)
+        wins = sum(net_outcome(row) > 0 for row in rows)
+        flats = sum(net_outcome(row) == 0 for row in rows)
+        return {"n": n, "wins": wins, "flat": flats, "losses": n - wins - flats,
+                "win_rate": wins / n if n else None,
+                "avg_r": math.fsum(row["r"] for row in rows) / n if n else None}
+
+    totals = aggregate(ordered)
+    return {"closed": totals["n"], "win_rate": totals["win_rate"],
+            "expectancy_r": totals["avg_r"], "wins": totals["wins"],
+            "flat": totals["flat"], "losses": totals["losses"],
+            "total_r": math.fsum(row["r"] for row in ordered),
+            "last20": aggregate(ordered[-20:]), "last50": aggregate(ordered[-50:]),
+            "by_template": {key: aggregate(rows) for key, rows in sorted(by_template.items())},
+            "by_policy": {key: aggregate(rows) for key, rows in sorted(by_policy.items())}}
+
+
 def annualized_sharpe(returns: list[float], periods_per_year: int = 252) -> float:
     """日收益序列 → 年化夏普（无风险利率按 0）。"""
     rs = [r for r in returns if r is not None and not math.isnan(r)]

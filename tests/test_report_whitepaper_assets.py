@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from copy import deepcopy
 from dataclasses import asdict
+from hashlib import sha256
 from html import escape
 from html.parser import HTMLParser
 import json
@@ -20,12 +21,14 @@ from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 
+from trading_system import report_assets
 from trading_system.data_models import PipelineResult
 from trading_system.report_html import render_html
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-PDF = "AI短线美股交易白皮书_20260730.pdf"
+PDF = "AI短线美股交易白皮书_20261212.pdf"
+LEGACY_PDF = "AI短线美股交易白皮书_20260730.pdf"
 
 
 def _pdf_bytes(label=b"TEST_FIXTURE"):
@@ -95,6 +98,27 @@ def _build(tmp_path, us, *, cn=None, hk=None, out=None):
         "--portfolio", str(tmp_path / "absent-portfolio"),
         "--out", str(out or tmp_path / "site"),
     ], cwd=REPOSITORY, capture_output=True, text=True, timeout=15)
+
+
+def test_packaged_whitepaper_matches_public_release_and_preserves_legacy_bytes():
+    assert report_assets.WHITEPAPER_FILENAME == PDF
+    for filename, public_name, digest in (
+        (PDF, "tiger-trading-20261212.pdf", "ce24b3e8f58238a2263c39828c0df763540a66b2fd31f51892858b4196991205"),
+        (LEGACY_PDF, "tiger-trading-20260730.pdf", "85f5abbd26b1f76c765255ce83ba73af88282e58b480887f2464e8f6e872dc67"),
+    ):
+        for folder, name in (("reports", filename), ("site", filename), ("pnl/public/whitepaper", public_name)):
+            data = report_assets.read_pdf_asset(REPOSITORY / folder, name)
+            assert sha256(data).hexdigest() == digest, (folder, name)
+    manuscript = (REPOSITORY / "reports" / PDF).with_suffix(".md").read_text(encoding="utf-8")
+    assert "2026.12.12 版" in manuscript
+    assert len([line for line in manuscript.splitlines() if line.startswith("## ")]) == 31
+    page = render_html(_result(), asset_dir=REPOSITORY / "reports")
+    assert [unquote(link["href"]) for link in _pdf_links(page)] == [PDF]
+
+
+def test_renderer_does_not_substitute_a_previous_edition_for_the_new_one(tmp_path):
+    (tmp_path / LEGACY_PDF).write_bytes(_pdf_bytes())
+    _assert_unavailable(render_html(_result(), asset_dir=tmp_path))
 
 
 def test_default_renderer_never_promises_an_unbundled_pdf(tmp_path, monkeypatch):
@@ -180,13 +204,13 @@ def test_report_cli_resolves_asset_at_actual_html_output(tmp_path, location):
 
 
 def test_exporter_preserves_legacy_declared_pdf_and_html_bytes(tmp_path):
-    page = _anchor(PDF)
+    page = _anchor(LEGACY_PDF)
     source = _market(tmp_path / "us", page)
-    (source / PDF).write_bytes(_pdf_bytes())
+    (source / LEGACY_PDF).write_bytes(_pdf_bytes())
     run = _build(tmp_path, source)
     assert run.returncode == 0, run.stderr
     assert (tmp_path / "site/us.html").read_bytes() == page.encode()
-    assert (tmp_path / "site" / PDF).read_bytes() == _pdf_bytes()
+    assert (tmp_path / "site" / LEGACY_PDF).read_bytes() == _pdf_bytes()
 
 
 def test_exporter_preserves_nested_encoded_pdf_with_query_and_fragment(tmp_path):

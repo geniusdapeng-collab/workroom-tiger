@@ -125,7 +125,7 @@ class PaperFacts:
         self.emit(sid, "registered", date_string)
         return sid
 
-    def emit(self, sid, kind, session, *, reason=None, bar=None, fill=None, close=None):
+    def emit(self, sid, kind, session, *, reason=None, bar=None, fill=None, close=None, review=None):
         if sid is None:
             return
         if sid not in self.signals:
@@ -148,6 +148,8 @@ class PaperFacts:
             event["fill"] = fill
         if close is not None:
             event["close"] = close
+        if review is not None:
+            event["review"] = review
         self.events.append(event)
         self.new.append(event)
         self.existing[event_id] = event
@@ -174,7 +176,12 @@ def _review_snapshot(result, ticker, session, earnings_dates):
     breadth = setup.get("sector_breadth")
     if isinstance(breadth, Real) and not isinstance(breadth, bool) and math.isfinite(breadth):
         snapshot.update(no_chase=setup["no_chase"], entry_ceiling=setup["entry_ceiling"])
-    if ticker in earnings_dates:
+    if setup.get("policy"):
+        snapshot.update(swing_policy=setup["policy"], no_chase=setup["no_chase"],
+                        earnings_date=setup["earnings_date"], earnings_source_id=setup["earnings_source_id"],
+                        key_level=setup["key_level"], entry_ceiling=setup["entry_ceiling"],
+                        event_clear_to=setup["event_clear_to"], earnings=[])
+    elif ticker in earnings_dates:
         earnings_date = date.fromisoformat(earnings_dates[ticker])
         in_window = session <= earnings_date <= session + timedelta(days=2)
         snapshot.update(earnings_date=earnings_date.isoformat(),
@@ -210,6 +217,10 @@ def project_journal(previous, state):
                 "exit": None, "exit_date": None, "r": None, "win": None,
                 "paper_event_ids": {},
             }
+            setup = signal["entry_budget"].get("entry_setup")
+            if setup:
+                rows[sid]["swing_policy"] = setup["policy"]
+                rows[sid]["entry_setup"] = setup
         row = rows[sid]
         if kind == "filled":
             if row["status"] != "pending":
@@ -226,6 +237,10 @@ def project_journal(previous, state):
                        r=close["r_multiple"], win=close["pnl_usd"] > 0,
                        pnl_usd=close["pnl_usd"], friction_cost=close["friction_cost"],
                        note=event["reason"])
+        elif kind == "d3_review":
+            if row["status"] != "open":
+                raise ValueError("D3 review requires a filled position")
+            row["d3_review"] = event["review"]
         elif kind in {"expired", "rejected"}:
             if row["status"] != "pending":
                 raise ValueError("Paper refusal does not follow a pending signal")
@@ -238,7 +253,11 @@ def project_journal(previous, state):
         sid = position.get("signal_id")
         if sid and position.get("last_bar_date"):
             row = rows[sid]
-            row["r_live"] = round((position["last_price"] - position["entry_price"])
-                                  * position["shares"] / max(position["risk_usd"], 1e-9), 3)
+            if position.get("swing_policy"):
+                mark = position["last_price"] * (1 - position["friction_bps"] / 10_000)
+                row["r_live"] = (mark - position["entry_price"]) * position["shares"] / position["risk_usd"]
+            else:
+                row["r_live"] = round((position["last_price"] - position["entry_price"])
+                                      * position["shares"] / max(position["risk_usd"], 1e-9), 3)
             row["mark_session"] = position["last_bar_date"]
     return legacy + list(rows.values())

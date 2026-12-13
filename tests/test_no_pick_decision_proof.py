@@ -1,19 +1,26 @@
 """WorkStore decision proof preserves the sealed no-pick rationale contract."""
 
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from trading_system.agent_evidence import EvidenceInvalid, normalize
+from trading_system import recommendation_scope
+from trading_system.agent_evidence import EvidenceInvalid, atomic_bytes, normalize
 from trading_system.llm import intelligence_required, work_proof
 from trading_system.llm.intelligence_proof import _verify_decision
 
 
+@pytest.mark.parametrize("current", [True, False])
 @pytest.mark.parametrize("action", ["WAIT", "AVOID"])
 @pytest.mark.parametrize("rationale", [None, "malformed"])
-def test_no_pick_workstore_decision_replays_sealed_rationale(tmp_path, monkeypatch, action, rationale):
+def test_no_pick_workstore_decision_replays_sealed_rationale(monkeypatch, tmp_path, action, rationale, current):
+    if current:
+        atomic_bytes(tmp_path, "source/trading_system/recommendation_scope.py",
+                     Path(recommendation_scope.__file__).read_bytes(), exclusive=True)
+    assert recommendation_scope.frozen_watch_slots(tmp_path, []) == (10 if current else 5)
     stage = "decision.debate"
     date = "2026-11-05"
     assessment = {"run_date": date, "market_timezone": "America/New_York"}
@@ -38,7 +45,7 @@ def test_no_pick_workstore_decision_replays_sealed_rationale(tmp_path, monkeypat
                "layer4.risk": {"picks": [], "action": action, "rejections": [],
                                "pick_rationale": rationale}, stage: decision}
     replay = SimpleNamespace(
-        run=tmp_path,  # This historical run predates the ten-stock source snapshot.
+        run=tmp_path,
         inputs={stage: bound, "layer4.risk": {"trade_date": date}},
         value=outputs.__getitem__, assessment=assessment,
         cutoff=datetime(2026, 11, 5, 21, 30, tzinfo=timezone.utc),

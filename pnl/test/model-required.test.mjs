@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -143,7 +144,7 @@ test('HTTP publishes model execution instructions without inventing account fill
   await mkdir(join(publicDir, 'whitepaper'), { recursive: true });
   await writeFile(join(publicDir, 'index.html'), '<!doctype html><title>TEST ONLY</title>');
   const pdf = Buffer.from('%PDF-1.4\nTEST MIME FIXTURE ONLY\n%%EOF');
-  await writeFile(join(publicDir, 'whitepaper', 'tiger-trading-20260730.pdf'), pdf);
+  await writeFile(join(publicDir, 'whitepaper', 'tiger-trading-20261212.pdf'), pdf);
   const app = await createPnlServer({ dataDir: join(path, 'private'), publicDir, token: TOKEN });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
@@ -160,11 +161,36 @@ test('HTTP publishes model execution instructions without inventing account fill
     assert.deepEqual(output.research.latest.executionDecisions, input.executionDecisions);
     assert.equal(output.research.latest.schemaVersion, 2);
     assert.equal(JSON.stringify(output).includes(TOKEN), false);
-    const document = await fetch(`${base}/whitepaper/tiger-trading-20260730.pdf`);
+    const document = await fetch(`${base}/whitepaper/tiger-trading-20261212.pdf`);
     assert.equal(document.status, 200); assert.match(document.headers.get('content-type'), /^application\/pdf/);
     assert.deepEqual(Buffer.from(await document.arrayBuffer()), pdf);
     const before = await readFile(join(path, 'private', 'research', 'records', '000000000001.json'));
     assert.equal((await post(input)).status, 200);
     assert.deepEqual(await readFile(join(path, 'private', 'research', 'records', '000000000001.json')), before);
+  } finally { await app.close(); }
+});
+
+test('public GET and HEAD serve the released whitepaper and preserve the original archive bytes', async t => {
+  const path = await directory(t);
+  const app = await createPnlServer({ dataDir: path, token: TOKEN });
+  try {
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${app.server.address().port}/whitepaper`;
+    for (const [version, length, sha256] of [
+      ['20261212', 849558, 'ce24b3e8f58238a2263c39828c0df763540a66b2fd31f51892858b4196991205'],
+      ['20260730', 4104128, '85f5abbd26b1f76c765255ce83ba73af88282e58b480887f2464e8f6e872dc67'],
+    ]) {
+      const url = `${base}/tiger-trading-${version}.pdf`;
+      const [get, head] = await Promise.all([fetch(url), fetch(url, { method: 'HEAD' })]);
+      for (const response of [get, head]) {
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('content-type'), 'application/pdf');
+        assert.equal(response.headers.get('content-length'), String(length));
+      }
+      assert.equal((await head.arrayBuffer()).byteLength, 0);
+      assert.equal(createHash('sha256').update(Buffer.from(await get.arrayBuffer())).digest('hex'), sha256);
+    }
+    assert.equal((await fetch(`${base}/missing.pdf`)).status, 404);
+    assert.equal((await fetch(`${base}/tiger-trading-20261212.pdf`, { method: 'POST' })).status, 405);
   } finally { await app.close(); }
 });

@@ -160,14 +160,23 @@ Deployment, rollback, exact-domain TLS activation and operator checks are docume
 
 ## Public trading whitepaper
 
-The unchanged historical PDF is served at `/whitepaper/tiger-trading-20260730.pdf` with `application/pdf`, exact Content-Length and existing static path/security boundaries. It is the original 2026-07 document (29 pages), SHA-256 `85f5abbd26b1f76c765255ce83ba73af88282e58b480887f2464e8f6e872dc67`, 4,104,128 bytes. Include it in the pinned `pnl/` release and verify source, archive and HTTPS download bytes. GET and HEAD work without the API being available. Its older model-passthrough and simulation descriptions do not weaken the current required-model execution contract. The page labels the document's original date and provides native read/download links.
+The methods panel (`#whitepaper`) and the no-script fallback both provide native reading and download links to the 2026.12.12 edition. The files live in `pnl/public/whitepaper/`. The original URL remains available for citations in past reports and in the current edition.
+
+| PDF path | Edition | Pages | Bytes | SHA-256 |
+|---|---|---:|---:|---|
+| `/whitepaper/tiger-trading-20261212.pdf` | Current | 32 | 849,558 | `ce24b3e8f58238a2263c39828c0df763540a66b2fd31f51892858b4196991205` |
+| `/whitepaper/tiger-trading-20260730.pdf` | July archive | 29 | 4,104,128 | `85f5abbd26b1f76c765255ce83ba73af88282e58b480887f2464e8f6e872dc67` |
+
+Include both PDFs in the pinned release. Verify their source, archive and HTTPS bytes against the table. Public GET and HEAD serve `application/pdf` and the exact length without requiring a dashboard read. The editable [Chinese source](../reports/AI短线美股交易白皮书_20261212.md) and the [report attachment](../reports/AI短线美股交易白皮书_20261212.pdf) live in the full repository. Publishing a whitepaper never changes a historical approval, fills a position or moves the account balance.
+
+Tiger uses `us-short-swing-v1` for new long-only US paper plans under `us-public-intelligence-paper-v2`. This change leaves the A-share, Hong Kong, demonstration and historical workflows under their own rules. The edition describes the paper strategy. It does not change the separate publication adapter described above or certify the version of a particular report.
 
 ## Reader interface
 
 The frontend follows the original Tiger report’s black-and-gold identity and pale-green research cards. Three accessible main tabs separate research, actual accounts, and methods. Research has overview, stock details and history tabs; stock-specific tabs expose the model’s full reasons, conditions, frozen market evidence and original sources. Arrow keys, Home and End switch tabs, and direct section links reveal their parent panel.
 
-The main heading is “噪声与信号” (Noise and Signal). The methods page explicitly labels the availability of decision-relevant information in public markets as a core theoretical assumption. Screening and cross-validation turn candidate signals into reviewable judgments; insufficient information preserves a wait decision. This copy does not assert proven information completeness or guaranteed returns.
+The main heading is “噪声与信号” (Noise and Signal). The methods page illustrates how a price change can invalidate the same plan, and distinguishes the standard five-session exit from extensions under study.
 
-The first screen shows research generation time and real-account observation time separately. Expired instructions remain historical, and an account with no new snapshot retains its original values and date. A failed refresh removes current instruction cards while keeping previously read account values visibly timestamped. Refresh reads the same public API; it never submits research or trades. Method explanations and the historical whitepaper remain separate from account performance.
+The first screen shows research generation time and real-account observation time separately. Expired instructions remain historical, and an account with no new snapshot retains its original values and date. A failed refresh removes current instruction cards while keeping previously read account values visibly timestamped. Refresh reads the same public API; it never submits research or trades. Method explanations and the whitepaper remain separate from account performance.
 
 All account history points come from the complete dashboard history. The execution list deduplicates actual fills from the latest 20 public account snapshots returned by the dashboard; the interface states that scope. It never synthesizes missing fills or historical performance. The public contract has no current MRS/SHS/ICS or three-market fields, so the interface does not transplant old static report scores.

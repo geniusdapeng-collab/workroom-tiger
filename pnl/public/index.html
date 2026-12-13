@@ -14,6 +14,7 @@
   <nav aria-label="站点导航"><a href="#research">决策日报</a><a href="#account">真实账户</a><a href="#method">交易方法</a><a href="#whitepaper">交易白皮书 ↗</a></nav>
   <button class="refresh-button" id="refresh-dashboard" type="button">刷新账簿 <span aria-hidden="true">↻</span></button>
 </div></header>
+<noscript><div class="noscript-notice"><p>请启用 JavaScript 以读取实时账簿和切换栏目。本页没有预置账户业绩。</p><p><a href="/whitepaper/tiger-trading-20261212.pdf" target="_blank" rel="noopener noreferrer">阅读 2026.12.12 版白皮书 ↗</a> · <a href="/whitepaper/tiger-trading-20261212.pdf" download="Tiger-Trading-Whitepaper-20261212.pdf">下载完整 PDF ↓</a></p></div></noscript>
 <main>
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero-topline"><span>TIGER AI 资产管理系统</span><span>PROCESS. DISCIPLINE. THE OPEN RECORD.</span></div>
@@ -104,35 +105,61 @@
     <section class="section execution-section" id="executions" aria-labelledby="executions-title"><div class="section-heading"><div><p class="section-index">ACTUAL EXECUTION REPORTS</p><h2 id="executions-title">团队实际做了什么。</h2></div></div><p class="section-description">展示最近 20 笔账户快照中已回报的真实成交；账户收益曲线与每日账页保留完整记录期。目标仓位不会替代实际持仓，计划价格不会替代成交价格。</p><div id="trades-list" class="trades-list"><p class="journal-empty">正在读取执行回报…</p></div></section>
   </div>
   <div id="main-panel-method" class="main-panel" role="tabpanel" aria-labelledby="main-tab-method" tabindex="0" data-panel-group="main" data-panel="method" hidden>
-    <section class="section method-intro" id="method"><p class="section-index">NO PREDICTION. PROCESS, DISCIPLINE, AUDIT.</p><h2>让每一个判断，有一条可复查的来路。</h2><p class="section-description">Tiger 研究市场、筛选候选并解释理由；规则限制风险；人类执行真实交易。Tiger PnL 把这三件事分别记录，让过程与结果可以对照。</p>
-      <article class="explain-card section-gap" aria-labelledby="signal-theory-title"><span class="card-number">NOISE &amp; SIGNAL</span><h3 id="signal-theory-title">噪声与信号 · 核心理论假设</h3><p>决策所需的信息，都可以从公开市场取得。研究的工作是从大量噪声中筛选、交叉验证关键的信号，并把它转为可复查的判断。信息不足时保留等待。</p></article>
-      <div class="four-steps"><article><span>01 / 市场环境</span><h3>现在，适合承担风险吗？</h3><p>先看市场整体状态和数据是否完整。环境不允许时停止新开仓，现金也是一种配置。</p></article><article><span>02 / 资金方向</span><h3>机会，是否有持续支撑？</h3><p>再看板块主线与产业链景气，分清公司消息、资金推进和短期热度。</p></article><article><span>03 / 具体买点</span><h3>这只股票，条件到了吗？</h3><p>结合价格结构、动能与公司证据提出候选，写清关注理由、入场条件和失效条件。</p></article><article><span>04 / 风险与执行</span><h3>判断错了，怎样退出？</h3><p>风险预算、仓位、止损与时间纪律先明确；符合条件再由真人执行，按真实回报记账。</p></article></div>
+    <section class="section method-intro" id="method">
+      <p class="section-index">Tiger / 美股公开情报研究 v2</p>
+      <h2>收盘时看好的股票，明天还值得买吗？</h2>
+      <p class="section-description">一只股票可以连续入选，但每笔纸面计划只有一个执行窗口。先核对今天新增的证据，再算明天还能接受什么价格。价格越界，计划就取消。</p>
+      <article class="explain-card section-gap" aria-labelledby="signal-theory-title">
+        <span class="card-number">白皮书第 18 页 · 假设算例</span>
+        <h3 id="signal-theory-title">同一只股票，100 美元和 103 美元有什么不同？</h3>
+        <p>假设止损在 97 美元，上方阻力在 106 美元，买卖两端各计 0.15% 成本。以 100 美元买入，每承担 1 美元风险，向上还有约 1.73 美元空间。若开盘涨到 103 美元，空间只剩约 0.43 美元，低于风险，计划取消。即使少买一半，比例也不会变。</p>
+        <p class="explain-note">示例只演示价格检查。通过这一关，还要核对事件、持仓和可用资金。<a class="text-button" href="#whitepaper">阅读完整白皮书 ↓</a></p>
+      </article>
+      <div class="four-steps">
+        <article><span>01 / 市场许可</span><h3>今天能承担多少风险？</h3><p>先检查基准行情和市场分项。分歧大时收紧预算，缺少必需数据时暂停新增计划。</p></article>
+        <article><span>02 / 板块主线</span><h3>多少同行一起走强？</h3><p>先核对板块成员的覆盖率，再看站上 50 日均线的比例。只有获选主线才有资格进入下一步。</p></article>
+        <article><span>03 / 产业链</span><h3>哪个环节真正受益？</h3><p>查原始公告，记录可能推翻判断的证据。同一主题下的多只股票共用风险额度。</p></article>
+        <article><span>04 / 个股买点</span><h3>今天出现了什么变化？</h3><p>逐日核对突破回踩、收缩启动或趋势恢复的先后顺序。原始分和修正分都要达标。</p></article>
+      </div>
     </section>
-    <section class="section"><div class="section-heading"><div><p class="section-index">PEOPLE, MODELS & RULES</p><h2>各司其职，才能对结果负责。</h2></div></div><div class="three-column">
-      <article class="explain-card"><span class="card-number">研究班组</span><h3>模型理解语义</h3><p>阅读消息、整理板块叙事、检查风险和组织多空观点。所有理由要能回到当时的来源与行情证据。</p></article>
-      <article class="explain-card"><span class="card-number">确定性规则</span><h3>程序约束数值</h3><p>评分门槛、资金预算、仓位与风控由规则限制。模型可以选择或否决合法候选，不能自行扩大风险上限。</p></article>
-      <article class="explain-card"><span class="card-number">真人团队</span><h3>执行并回报事实</h3><p>人类在券商落实交易，检查成交和账户凭证。研究与paper核算不等于实盘，真实盈亏来自实际成交回报。</p></article>
+    <section class="section whitepaper-section" id="whitepaper" aria-labelledby="whitepaper-title">
+      <div class="whitepaper-card">
+        <div class="whitepaper-edition" aria-hidden="true">TIGER<br>WHITE<br>PAPER<span>2026 / 12</span></div>
+        <div class="whitepaper-copy">
+          <p class="section-index">THE METHOD / 交易方法</p>
+          <h2 id="whitepaper-title">从选股到退出，<br>复核一笔完整计划。</h2>
+          <p class="whitepaper-name">《TigerBot 美股短线交易白皮书》</p>
+          <p class="whitepaper-meta">2026 年 12 月 12 日版 · 32 页 · 0.85 MB</p>
+          <p class="whitepaper-description">第 13–15 页对照三种买点，第 17–18 页复算价格上限，第 25 页查看同一笔计划在三种开盘价下的结果。第 28–30 页说明如何检验规则是否有效。</p>
+          <div class="whitepaper-actions">
+            <a class="whitepaper-read" href="/whitepaper/tiger-trading-20261212.pdf" target="_blank" rel="noopener noreferrer">阅读白皮书 <span aria-hidden="true">↗</span></a>
+            <a class="whitepaper-download" href="/whitepaper/tiger-trading-20261212.pdf" download="Tiger-Trading-Whitepaper-20261212.pdf">下载完整 PDF <span aria-hidden="true">↓</span></a>
+          </div>
+          <p class="whitepaper-version-note">Tiger 美股公开情报研究 v2在新增的美股普通做多纸面计划中采用本书的方法。A 股、港股和其他研究模式不随此版切换。每期以对应报告和批准记录中的版本为准，历史计划保留原规则。示例不构成投资建议，也不代表实盘业绩。</p>
+        </div>
+      </div>
+    </section>
+    <section class="section"><div class="section-heading"><div><p class="section-index">PEOPLE, MODELS &amp; RULES</p><h2>谁来核验证据，谁来决定风险？</h2></div></div><div class="three-column">
+      <article class="explain-card"><span class="card-number">模型复核</span><h3>把判断追溯到原文</h3><p>模型核对消息主体、发布时间与反证，复核多空意见。缺少必需的模型结果时，规则评分不能代替完整研究。</p></article>
+      <article class="explain-card"><span class="card-number">数值规则</span><h3>先算风险，再定股数</h3><p>程序扣除已有持仓和待执行预留，在可用现金、仓位和风险预算内计算股数。模型终审只能收紧已批准的范围。</p></article>
+      <article class="explain-card"><span class="card-number">真实账户</span><h3>成交单独核实</h3><p>Tiger 在此流程只生成纸面研究，不自动向券商提交订单。真实账户单独记录团队回报的成交与账户快照。</p></article>
     </div></section>
-    <section class="section"><div class="section-heading"><div><p class="section-index">RISK COMES FIRST</p><h2>刻意不赚的钱，也是纪律。</h2></div></div><div class="two-column">
-      <article class="explain-card"><h3>先设退出条件，再讨论收益</h3><p>计划从可承担的风险倒推仓位。单票、组合和同一产业链都受预算限制；结构破坏或超过时间窗口时，按纪律复核退出。</p><p class="explain-note">计划止损不是亏损保证。跳空、滑点、费用与执行延迟都可能放大实际损失。</p></article>
-      <article class="explain-card"><h3>证据不够，就保留“等待”</h3><p>数据源失败、模型结果缺失或证据未过核验时，不以编造的结果补位。WAIT 和观察是正式输出，没有新指令时不强行交易。</p></article>
-      <article class="explain-card"><h3>不把漂亮回测当作结论</h3><p>策略和参数改动需要样本外检验，检查是否只是对过去数据过度拟合。未经充分样本与统计验证，不以短期胜率或收益宣称有效。</p></article>
-      <article class="explain-card"><h3>亏损与更正，保留原记录</h3><p>账户与研究各有独立的顺序账簿。更正通过新增记录表达，不把旧答案改成后来才知道的答案。哈希帮助核对记录，不代替券商真实性核验。</p></article>
+    <section class="section"><div class="section-heading"><div><p class="section-index">RISK COMES FIRST</p><h2>什么情况下取消，持有多久退出？</h2></div></div><div class="two-column">
+      <article class="explain-card"><h3>只在下一合格交易时段复核</h3><p>首个可执行价格须高于关键位和止损，且不超过批准上限。扣除双边成本后，到阻力的净空间至少要覆盖一次初始风险（1R）。不合格就取消，不顺延。</p></article>
+      <article class="explain-card"><h3>先检查已经生效的止损</h3><p>日线无法判断止损和净盈利 2R 谁先触及时，先计原止损。未触及原止损而首次达到 2R，下一交易时段才提高保护线。跳空和滑点可能放大损失。</p></article>
+      <article class="explain-card"><h3>第 3 日复核，第 5 日计划退出</h3><p>首次模拟成交日记为 D1。D3 收盘核对浮盈、板块表现和支撑。常规持仓若未提前退出，按 D5 收盘情景结算。依据 D3 表现提前离场或延至最迟 D15 的做法只供独立研究。</p></article>
+      <article class="explain-card"><h3>胜率要看分母</h3><p>选股方向、纸面交易和真实账户分开统计。纸面净胜率只看同版已核验的平仓交易，扣费后净赚才算赢。没有平仓样本就不报胜率。</p></article>
     </div></section>
     <section class="section" aria-labelledby="reading-title"><div class="section-heading"><div><p class="section-index">HOW TO READ TIGER PnL</p><h2 id="reading-title">读懂一张卡，先看这五处。</h2></div></div><div class="reading-questions">
-      <details open><summary>为什么选它 / 为什么现在</summary><p>前者说明关注这家公司或价格结构的理由，后者说明本轮时点的证据。理由应能与列出的新闻来源、行情日期相互核对。</p></details>
-      <details><summary>入场参考 / 认错线 / 计划股数</summary><p>这是研究中已核验的计划值，使用计划资金基准计算。观察标的不提供执行数值；真实账户规模、实际成交和持仓另记。</p></details>
-      <details><summary>执行办法 / 何时撤销</summary><p>入场条件说明什么发生后才考虑行动；失效条件说明何时不再成立。两者必须一起读，不能只摘出一个价格。</p></details>
-      <details><summary>有效范围 / 行情日期</summary><p>生成时间是研究完成时间，行情日期是模型引用的数据时点，有效范围是指令适用窗口。过期只留作复盘，不自动延长。</p></details>
-      <details><summary>研究记录 / 真实账户</summary><p>研究展示的是模型当时的判断；真实账户展示实际持仓、成交与净资产。研究更新不会制造新的账户收益点，未回报成交时不推断已成交。</p></details>
+      <details open><summary>为什么选它 / 为什么现在</summary><p>前者说明关注这家公司或价格结构的理由，后者说明今天新增的证据。对照消息原文、公布时间和行情日期，检查当时能否得出这个判断。</p></details>
+      <details><summary>入场参考 / 认错线 / 计划股数</summary><p>这些数值来自纸面计划。观察股不提供可执行的价格和数量。计划价只供模拟核算，真实持仓以账户记录为准。</p></details>
+      <details><summary>执行办法 / 何时撤销</summary><p>一起看价格条件和失效条件。持有期内将遇到财报时，常规计划回避。财报时间待核时，保留等待。</p></details>
+      <details><summary>有效范围 / 行情日期</summary><p>行情日期标识证据时点，生成时间记录研究何时完成，有效范围说明计划何时到期。过期计划只供复盘。</p></details>
+      <details><summary>研究记录 / 真实账户</summary><p>研究更新不会增加真实账户的收益记录。未收到新的账户快照时，净资产和截至时间保留原值。</p></details>
     </div></section>
-    <section class="section whitepaper-section" id="whitepaper" aria-labelledby="whitepaper-title">
-      <div class="whitepaper-card"><div class="whitepaper-edition" aria-hidden="true">TIGER<br>WHITE<br>PAPER<span>2026 / 07</span></div><div class="whitepaper-copy"><p class="section-index">THE METHOD / 交易方法</p><h2 id="whitepaper-title">先写清楚，<br>为什么值得做。</h2><p class="whitepaper-name">《AI 短线美股交易（1–15 天波段版）白皮书》</p><p class="whitepaper-meta">2026 年 7 月原版 · 29 页 · 4.10 MB</p><p class="whitepaper-description">从市场环境、资金主线与产业链，到入场、止损和复盘，完整说明 Tiger 交易体系的来路。</p><div class="whitepaper-actions"><a class="whitepaper-read" href="/whitepaper/tiger-trading-20260730.pdf" target="_blank" rel="noopener noreferrer">阅读白皮书 <span aria-hidden="true">↗</span></a><a class="whitepaper-download" href="/whitepaper/tiger-trading-20260730.pdf" download="Tiger-Trading-Whitepaper-20260730.pdf">下载原版 PDF <span aria-hidden="true">↓</span></a></div><p class="whitepaper-version-note">这是保留原貌的历史版本，包含当时的规则分工、透传与模拟盘口径。当前交易以本轮经核验的必需模型指令和实际执行回报为准，模型失败时不以规则结果替代。</p></div></div>
-    </section>
-
     <section class="principles-section" id="principles" aria-labelledby="principles-title">
       <div class="principles-inner"><div class="principles-intro"><p class="section-index">04 / OUR COMMITMENT</p><h2 id="principles-title">盈利不加滤镜。<br>亏损不翻篇。</h2><p>PnL 是 Profit &amp; Loss。<br>这个名字，同时容纳两种结果。</p><span class="principles-signature">TIGER PnL <span aria-hidden="true">↗</span></span></div><div class="principles-list">
-        <article><span>01</span><div><h3>决策与执行，都留下依据</h3><p>Tiger 产出交易指令，真人团队执行落单。指令保留当时的理由与目标配置；真实账户按实际执行回报记账，缺失的回报保留待更新状态。</p></div></article>
+        <article><span>01</span><div><h3>决策与执行，都留下依据</h3><p>纸面计划保留当时的证据和目标配置。真实账户依据实际执行回报记账，缺失的回报保留待更新状态。</p></div></article>
         <article><span>02</span><div><h3>从第一天持续记账</h3><p>盈利与亏损采用相同口径。每次更新标明数据截至时间，历史更正通过新增记录说明原因。</p></div></article>
         <article id="methodology"><span>03</span><div><h3>把计算口径摊开</h3><p id="methodology-text">首笔真实账户记录建立基准。收益需区分市场盈亏与出入金；口径与资金流信息完整后展示可比收益，不把入金算成盈利。</p><p class="methodology-detail" id="methodology-detail">样本不足时不展示年化收益或胜率。回撤衡量记账期内的净值回落。</p></div></article>
         <article><span>04</span><div><h3>记录结果，不承诺结果</h3><p>本网站公开 Tiger 的交易决策、团队执行与账户结果，不向读者承诺收益。历史表现不代表未来收益，投资存在本金损失风险。</p></div></article>
@@ -143,5 +170,4 @@
 </div>
 </main>
 <footer class="site-footer"><div class="footer-top"><a class="brand" href="#top">TIGER<span class="brand-pnl">PnL</span></a><span>一份持续书写的真实账户账簿。</span><a class="back-top" href="#top">返回顶部 ↑</a></div><div class="footer-bottom"><span>© <span id="copyright-year">2026</span> TIGER PnL · PROFIT & LOSS</span><span>记录结果，不承诺结果</span><span>TIGERPNL.COM</span></div></footer>
-<noscript><div class="noscript-notice"><p>请启用 JavaScript 以读取实时账簿和切换栏目。本页没有预置账户业绩。</p><p><a href="/whitepaper/tiger-trading-20260730.pdf" target="_blank" rel="noopener noreferrer">阅读交易白皮书 ↗</a> · <a href="/whitepaper/tiger-trading-20260730.pdf" download="Tiger-Trading-Whitepaper-20260730.pdf">下载原版 PDF ↓</a></p></div></noscript>
 </body></html>

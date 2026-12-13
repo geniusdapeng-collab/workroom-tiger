@@ -16,7 +16,7 @@ import tempfile
 from urllib.parse import unquote, urlsplit
 
 
-WHITEPAPER_FILENAME = "AI短线美股交易白皮书_20260730.pdf"
+WHITEPAPER_FILENAME = "AI短线美股交易白皮书_20261212.pdf"
 
 
 class ReportAssetError(ValueError):

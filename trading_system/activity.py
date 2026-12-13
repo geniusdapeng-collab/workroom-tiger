@@ -42,7 +42,7 @@ def assign_pools(sectors: list, *, active: bool) -> None:
     for sector in sectors:
         sector.in_main_pool = sector.in_sub_pool = False
         eligible = (sector.shs >= config.SHS_MAIN_POOL
-                    and math.isfinite(sector.breadth)
+                    and sector.breadth is not None and math.isfinite(sector.breadth)
                     and sector.breadth >= config.BREADTH_HEALTHY)
         if eligible:
             if main_count < config.MAIN_POOL_MAX:
@@ -53,7 +53,7 @@ def assign_pools(sectors: list, *, active: bool) -> None:
                 sector.evidence.append("主线名额已满；保留已达原阈值的次主线轻仓资格")
         elif sector.shs >= config.SHS_SUB_POOL:
             sector.in_sub_pool = True
-            if sector.shs >= config.SHS_MAIN_POOL and not math.isfinite(sector.breadth):
+            if sector.shs >= config.SHS_MAIN_POOL and (sector.breadth is None or not math.isfinite(sector.breadth)):
                 sector.evidence.append(
                     f"{sector.etf} SHS≥{config.SHS_MAIN_POOL} 但广度数据缺失 → "
                     "不进主线池（主线入池需广度≥60%证据），降次主线")
@@ -81,10 +81,42 @@ def risk_group(chain: str, sector: str) -> str:
     return chain or (f"sector:{sector}" if sector else "unmapped")
 
 
-def portfolio_reservations(state: dict | None, account: float) -> tuple[float, dict, set, bool]:
+def risk_groups(ticker: str, chain: str, sector: str) -> list[str]:
+    """Charge a position once to every overlapping thematic limit."""
+    from .tech_chain.universe import TECH_SUBCHAINS
+    ticker = ticker.upper()
+    groups = [risk_group(chain, sector)]
+    groups.extend(key for key, node in CHAINS.items()
+                  if any(ticker in node[link]["tickers"]
+                         for link in ("upstream", "midstream", "downstream")))
+    groups.extend("tech:" + key for key, node in TECH_SUBCHAINS.items()
+                  if any(ticker in symbols for symbols in node["links"].values()))
+    return list(dict.fromkeys(groups))
+
+
+def reserved_risk(record: dict, *, pending: bool, swing: bool) -> tuple[list[str], float]:
+    """Retain previously approved limits even if the thematic map changes."""
+    chain, sector = record.get("chain", ""), record.get("sector", "")
+    primary = record.get("risk_group") or risk_group(chain, sector)
+    groups = [primary]
+    if swing:
+        setup = record.get("entry_budget", {}).get("entry_setup", {})
+        groups = list(dict.fromkeys([primary, *setup.get("risk_groups", []),
+                                     *risk_groups(record["ticker"], chain, sector)]))
+    if pending:
+        return groups, record.get("risk_usd") if swing else record.get("risk_usd", 0)
+    stop = record["stop"]
+    if swing:
+        stop *= 1 - record.get("friction_bps", config.COST_BPS) / 10_000
+    return groups, record["shares"] * max(0.0, record["entry_price"] - stop)
+
+
+def portfolio_reservations(state: dict | None, account: float, *,
+                           swing: bool = False) -> tuple[float, dict, set, bool]:
     """Reserve existing and pending exposure; unknown pending value blocks new plans."""
     state = state or {}
-    gross, groups, tickers, incomplete = 0.0, {}, set(), False
+    gross, groups, tickers = 0.0, {}, set()
+    incomplete = swing and bool(state.get("valuation_incomplete"))
     for pending, records in ((False, state.get("positions", [])),
                              (True, state.get("pending", []))):
         for record in records:
@@ -96,11 +128,16 @@ def portfolio_reservations(state: dict | None, account: float) -> tuple[float, d
                     or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0):
                 incomplete = True
                 continue
+            if swing and pending:
+                price *= 1 + record.get("entry_budget", {}).get("entry_friction_bps", config.COST_BPS) / 10_000
             gross += shares * price / account
-            group = record.get("risk_group") or risk_group(record.get("chain", ""), record.get("sector", ""))
-            risk = (record.get("risk_usd", 0) if pending else
-                    shares * max(0.0, record["entry_price"] - record["stop"]))
-            groups[group] = groups.get(group, 0.0) + risk
+            keys, risk = reserved_risk(record, pending=pending, swing=swing)
+            if (not isinstance(risk, (int, float)) or isinstance(risk, bool)
+                    or not math.isfinite(risk) or risk < 0 or (swing and pending and risk == 0)):
+                incomplete = True
+                continue
+            for key in keys:
+                groups[key] = groups.get(key, 0.0) + risk
     return gross, groups, tickers, incomplete
 
 

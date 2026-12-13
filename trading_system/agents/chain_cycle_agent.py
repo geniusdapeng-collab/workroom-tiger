@@ -23,7 +23,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from .. import config
+from .. import config, short_swing
 from ..chains import CHAINS
 from ..data_models import ChainLink, ChainState
 from ..indicators import (
@@ -44,7 +44,7 @@ class ChainCycleAgent(BaseAgent):
 
         states: list[ChainState] = []
         for cid, cdef in CHAINS.items():
-            state = self._score_chain(cid, cdef, spy_close, stock_data)
+            state = self._score_chain(cid, cdef, spy_close, stock_data, swing=short_swing.enabled(context))
             if state:
                 states.append(state)
 
@@ -58,7 +58,7 @@ class ChainCycleAgent(BaseAgent):
     # ------------------------------------------------------------
 
     def _score_chain(self, cid: str, cdef: dict, spy_close: pd.Series,
-                     stock_data: dict[str, pd.DataFrame]) -> ChainState | None:
+                     stock_data: dict[str, pd.DataFrame], *, swing=False) -> ChainState | None:
         links: dict[str, ChainLink] = {}
         all_closes: dict[str, pd.Series] = {}
 
@@ -102,7 +102,7 @@ class ChainCycleAgent(BaseAgent):
         rotation_score, rotation_signal, leading = self._rotation(links)
 
         # 4) 周期阶段
-        stage, stage_reason = self._classify_stage(rs, breadth, links)
+        stage, stage_reason = self._classify_stage(rs, breadth, links, swing=swing)
         s_stage = _STAGE_SCORE[stage]
 
         ics = round(
@@ -169,12 +169,12 @@ class ChainCycleAgent(BaseAgent):
         return 5.0, "各环节无序", lead_names[leading]
 
     @staticmethod
-    def _classify_stage(rs: pd.Series, breadth: float, links: dict[str, ChainLink]) -> tuple[str, str]:
+    def _classify_stage(rs: pd.Series, breadth: float, links: dict[str, ChainLink], *, swing=False) -> tuple[str, str]:
         rs = rs.dropna()
         if len(rs) < 70:
             return "复苏", "数据不足，默认早期"
-        slope_63 = rs.iloc[-1] / rs.iloc[-63] - 1.0
-        slope_20 = rs.iloc[-1] / rs.iloc[-20] - 1.0
+        slope_63 = rs.iloc[-1] / rs.iloc[-64 if swing else -63] - 1.0
+        slope_20 = rs.iloc[-1] / rs.iloc[-21 if swing else -20] - 1.0
         rs_pos = rs.iloc[-1] / rs.tail(252).max() - 1.0
 
         mid_mom = links["midstream"].momentum if not math.isnan(links["midstream"].momentum) else 0.0

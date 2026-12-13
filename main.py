@@ -85,13 +85,12 @@ def _resolve_out_dir(requested: str, synthetic: bool) -> str:
 
 def _journal_section(stats: dict) -> str:
     if not stats or stats.get("closed", 0) == 0:
-        return "## 十一、胜率追踪（信号日记）\n\n尚无已结算信号——账本从今天开始积累，" \
-               "每笔放行信号将按出场规则自动结算。\n"
+        return "## 十一、胜率追踪（信号日记）\n\n尚无已结算信号，净胜率与期望暂无结果。\n"
     lines = ["## 十一、胜率追踪（信号日记）", ""]
     lines.append(f"- 已结算 **{stats['closed']}** 笔（未结算信号 {stats['open']}）｜ "
                  f"累计 **{stats['total_r']}R**")
     lines.append(f"- 总胜率 **{stats['win_rate']:.1%}** ｜ 期望 **{stats['expectancy_r']}R** ｜ "
-                 f"利润因子 {stats['profit_factor']}")
+                 f"利润因子 {_metric(stats['profit_factor'])}")
     l20, l50 = stats["last20"], stats["last50"]
     if l20["n"]:
         lines.append(f"- 近 20 笔: 胜率 {l20['win_rate']:.1%}（期望 {l20['avg_r']}R）"
@@ -270,7 +269,10 @@ def _daily_strict(args, provider, execution) -> DailyRunResult:
 
                 return execution.call_io("paper.market_history", {"ticker": ticker, "days": 400}, observed)
 
-            observations = PaperObservations(execution.admitted_at, load_paper_frame)
+            if result.raw.get("swing_policy"):
+                observations = PaperObservations(execution.admitted_at, execution.swing_frames.get)
+            else:
+                observations = PaperObservations(execution.admitted_at, load_paper_frame)
             stages = {item["stage"]: item for item in execution.summary()}
             references = {
                 "market_ref": stages["data.prepare"]["output_ref"],
@@ -312,6 +314,9 @@ def _daily_strict(args, provider, execution) -> DailyRunResult:
                     ticker.upper(): day for ticker, day
                     in read_json(paths.calendar_override_path).get("earnings", {}).items()
                 }
+                if result.raw.get("swing_policy"):
+                    from trading_system.swing_workflow import effective_earnings
+                    observations.earnings_dates = effective_earnings(observations.earnings_dates, result.raw)
                 sim_out = sim.step(result.trade_date, result, get_bar, paper=observations,
                                    run_id=execution.run_id, references=references, persist=False)
             else:
@@ -744,6 +749,10 @@ def _intraday(args, provider) -> None:
     print(f"\n监控结束，共 {len(alerts)} 条触发。")
 
 
+def _metric(value, fmt="", suffix="") -> str:
+    return "暂无结果" if value is None else format(value, fmt) + suffix
+
+
 def _backtest(args, provider) -> None:
     from trading_system.backtest import (
         GateParams, collect_day_frames, run_backtest,
@@ -757,9 +766,9 @@ def _backtest(args, provider) -> None:
         prov, universe, days=args.bt_days + 200, signal_days=args.bt_days, top_n=args.top)
     res = run_backtest(frames, panel, GateParams())
 
-    lines = [f"# 回测报告 — {res['n_days']} 个信号日（provider={prov.name}）", ""]
-    lines.append(f"- 交易 **{res['n_trades']}** 笔 ｜ 胜率 **{res['win_rate']:.1%}** ｜ "
-                 f"期望 **{res['expectancy_r']}R** ｜ 利润因子 {res['profit_factor']}")
+    lines = [f"# 历史价格研究（未经新版逐笔审批） — {res['n_days']} 个信号日（provider={prov.name}）", ""]
+    lines.append(f"- 交易 **{res['n_trades']}** 笔 ｜ 胜率 **{_metric(res['win_rate'] if res['n_trades'] else None, '.1%')}** ｜ "
+                 f"期望 **{_metric(res['expectancy_r'] if res['n_trades'] else None, suffix='R')}** ｜ 利润因子 {_metric(res['profit_factor'])}")
     lines.append(f"- 累计 {res['total_r']}R ｜ 组合收益 {res['port_total_return']:.2%} ｜ "
                  f"夏普 {res['port_sharpe']} ｜ 最大回撤 {res['port_max_dd']:.2%}")
     lines.append("")
@@ -798,13 +807,13 @@ def _tune(args, provider) -> None:
         prov, universe, days=args.bt_days + 200, signal_days=args.bt_days, top_n=args.top)
     wfa = run_wfa(frames, panel)
 
-    lines = ["# WFA 滚动前推调参报告", ""]
+    lines = ["# WFA 滚动前推调参报告", "仅作历史价格研究，未重建新版审批。参数只在训练段选择，不自动用于纸面晨报。", ""]
     lines.append(f"折数 {wfa.get('n_folds')} ｜ 网格 {wfa.get('grid_size')} 组合 ｜ "
                  f"试验校正 N={wfa.get('n_folds', 0) * wfa.get('grid_size', 0)}")
     oos = wfa.get("oos_aggregate", {})
     lines.append(f"\n## 样本外（OOS）汇总\n")
-    lines.append(f"- 交易 {oos.get('trades')} 笔 ｜ 胜率 {oos.get('win_rate', 0):.1%} ｜ "
-                 f"期望 {oos.get('expectancy_r')}R ｜ 夏普 {oos.get('sharpe')} ｜ "
+    lines.append(f"- 交易 {oos.get('trades')} 笔 ｜ 胜率 {_metric(oos.get('win_rate') if oos.get('trades') else None, '.1%')} ｜ "
+                 f"期望 {_metric(oos.get('expectancy_r') if oos.get('trades') else None, suffix='R')} ｜ 夏普 {_metric(oos.get('sharpe'))} ｜ "
                  f"回撤 {oos.get('max_dd', 0):.2%}")
     lines.append(f"- {wfa.get('dsr_note')}")
     lines.append(f"- 推荐: {wfa.get('recommended_note')}")
@@ -813,7 +822,7 @@ def _tune(args, provider) -> None:
     lines.append("|---|---|---|---|---|---|---|")
     for f_ in wfa.get("folds", []):
         lines.append(f"| {f_['fold']} | {f_['train']} | {f_['test']} | {f_['is_params']} "
-                     f"| {f_['is_sharpe']:.2f} | {f_['oos_win_rate']:.0%} | {f_['oos_expectancy']} |")
+                     f"| {_metric(f_['is_sharpe'], '.2f')} | {_metric(f_['oos_win_rate'] if f_['oos_trades'] else None, '.0%')} | {_metric(f_['oos_expectancy'] if f_['oos_trades'] else None)} |")
     path = os.path.join(args.out, "WFA报告.md")
     os.makedirs(args.out, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:

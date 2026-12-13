@@ -11,8 +11,9 @@ CONTRACT = "tiger.research-audit.v1"
 _GATES = ("market_data", "hard_filter", "entry_setup", "numeric_risk", "portfolio", "company", "model")
 _REQUIRED = {"pipeline.prepare", "layer0.scan", "layer3.tss", "layer4.risk",
              "decision.debate", "review.daily"}
-_PORTFOLIO_LIMITS = {"position_slots_exhausted", "group_risk_budget_exhausted", "gross_budget_exhausted"}
-_MISSING_RISK = {"sector_evidence_missing", "sector_chase_evidence_missing", "existing_budget_unverifiable"}
+_PORTFOLIO_LIMITS = {"position_slots_exhausted", "group_risk_budget_exhausted", "gross_budget_exhausted", "cash_exhausted"}
+_MISSING_RISK = {"sector_evidence_missing", "sector_chase_evidence_missing", "existing_budget_unverifiable",
+                 "market_data_unknown", "chain_risk_unknown", "event_window_unknown", "resistance_unknown"}
 _ATTEMPT_EVENTS = re.compile(
     r"parent-attempts/[1-9][0-9]*/events\.jsonl\Z")
 
@@ -52,7 +53,7 @@ def candidate_funnel(universe, scan, scored, risk, debate, roster=None, intellig
         company = companies.get(ticker)
         action = model.get(ticker)
         template = candidate.get("entry_template") if candidate else None
-        no_data = filtered in {"no_data", "short_history"}
+        no_data = filtered in {"no_data", "short_history", "incomplete_history"}
         gates = dict.fromkeys(gate_names, _gate("not_applicable"))
         gates["market_data"] = _gate("unknown", filtered) if no_data else _gate("passed")
         gates["hard_filter"] = (_gate("unknown", filtered) if no_data else

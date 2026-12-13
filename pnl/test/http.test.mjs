@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { request as rawRequest } from 'node:http';
 import { createPnlServer } from '../server.mjs';
 import { publishRecord } from '../publish.mjs';
@@ -96,13 +97,13 @@ test('publisher rejects incomplete website receipts even when POST and GET agree
 
 test('startup rejects weak authentication and repository-local data paths', async () => {
   await assert.rejects(createPnlServer({ dataDir: '/tmp/unused', token: 'short' }), /32-512/);
-  await assert.rejects(createPnlServer({ dataDir: new URL('../private-data', import.meta.url).pathname, token: TEST_TOKEN }), /outside the source/);
+  await assert.rejects(createPnlServer({ dataDir: fileURLToPath(new URL('../private-data', import.meta.url)), token: TEST_TOKEN }), /outside the source/);
 });
 
 test('startup resolves data symlinks before checking source and static directory boundaries', async t => {
   const path = await mkdtemp(join(tmpdir(), 'tiger-pnl-symlink-'));
   t.after(() => rm(path, { recursive: true, force: true }));
-  await symlink(new URL('..', import.meta.url).pathname, join(path, 'source-link'));
+  await symlink(fileURLToPath(new URL('..', import.meta.url)), join(path, 'source-link'));
   await assert.rejects(createPnlServer({ dataDir: join(path, 'source-link'), token: TEST_TOKEN }), /outside the source/);
   const publicDir = join(path, 'public'); await mkdir(publicDir); await symlink(publicDir, join(path, 'public-link'));
   await assert.rejects(createPnlServer({ dataDir: join(path, 'public-link'), publicDir, token: TEST_TOKEN }), /outside the source.*public/);
