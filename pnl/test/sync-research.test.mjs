@@ -13,7 +13,7 @@ const DATE = '2026-01-03'; const PROFILE = 'us-public-model-required-paper-v1'; 
 const TEST_TOKEN = 'SYNC-UNIT-TEST-ONLY-NEVER-A-REAL-SECRET';
 const hash = value => createHash('sha256').update(value).digest('hex');
 function envelope(operation, changes = {}) { return { schema_version: 'tiger.agent-result/v1', operation, operation_ok: true, run_id: RUN, status: 'completed', execution_mode: 'paper', data: {}, summary: null, verification: null, limitations: [], evidence_refs: [], error: null, ...changes }; }
-async function setup(t) {
+async function setup(t, release) {
   const path = await mkdtemp(join(tmpdir(), 'tiger-pnl-sync-test-')); t.after(() => rm(path, { recursive: true, force: true }));
   const stateRoot = join(path, 'agent'); const runDir = join(stateRoot, 'runs', RUN); await mkdir(runDir, { recursive: true });
   const originalRequest = { schema_version: 'tiger.agent-request/v1', profile: PROFILE, paper_account: 'public-usd', idempotency_key: `tigerpnl-research-${PROFILE}-${DATE}` };
@@ -21,6 +21,7 @@ async function setup(t) {
   const refs = [];
   const summary = { picks: [{ ticker: 'AAPL', position_pct: 0.1, card: 'TEST RESEARCH ONLY\nPrice < 120; watch risk.' }], watchlist: [{ ticker: 'MSFT', evidence: ['TEST observation only'], stop_plan: 'TEST research risk' }], positions: [{ ticker: 'FAKE', shares: 999999 }], pending: [{ ticker: 'FAKE' }], cash_usd: 987654321, equity_usd: 987654321, market_value_usd: 987654321, action: 'TRADE', market_view: 'UNIT TEST RESEARCH FIXTURE ONLY', as_of: { market_date: DATE, market_timezone: 'America/New_York', admitted_at_utc: '2026-01-03T20:00:00Z', benchmark_last_bar: '2026-01-02', freshness: {} }, disclosures: { synthetic: false, execution_mode: 'paper', model_mode: 'enabled', model_required: true, data_coverage: '9/10', scan_stats: { universe_size: 10 } } };
   summary.model = modelFixture();
+  if (release !== undefined) summary.model.release = release;
   summary.action_summary = 'UNIT TEST ONLY: reviewed model instructions, never a real business result.';
   summary.execution_decisions = [instructionFixture({ action: 'buy' }), instructionFixture({ symbol: 'MSFT' })];
   raw.summary = structuredClone(summary);
@@ -30,7 +31,7 @@ async function setup(t) {
   const verification = envelope('verify', { verification: verified, evidence_refs: refs, data: { source: { tree_sha256: 'b'.repeat(64) } } });
   const env = { TIGER_AGENT_PYTHON: '/test/trusted/python', TIGER_AGENT_STATE_ROOT: stateRoot, TIGER_AGENT_PERMISSION: 'paper', TIGER_PNL_SYNC_STATE_DIR: join(path, 'sync'), TIGER_PNL_WRITE_TOKEN: TEST_TOKEN, TIGER_PNL_URL: 'https://example.com', LLM_BACKEND: 'api', LLM_BASE_URL: 'https://api.deepseek.com', LLM_MODEL: 'deepseek-flash', LLM_API_KEY: 'SYNC-UNIT-TEST-ONLY-MODEL-KEY' };
   const calls = []; const published = [];
-  const invoke = async (operation, input) => { calls.push({ operation, input }); if (operation === 'doctor') return envelope(operation, { status: 'ready', data: { access_mode: 'paper' } }); if (operation === 'describe') return envelope(operation, { status: 'ready', data: { profile: { profile: input.profile, execution: { model_mode: 'enabled' }, model_contract: { provider: 'deepseek', model: 'deepseek-flash', release: 'DeepSeek-V4.1-Flash-1017', required: true, search_mode: 'provider_native_search' } }, access_mode: 'paper' } }); if (operation === 'run') return envelope(operation, { status: 'accepted' }); if (operation === 'status') return envelope(operation); if (operation === 'receipt') return receipt; if (operation === 'verify') return verification; throw new Error('Unexpected operation'); };
+  const invoke = async (operation, input) => { calls.push({ operation, input }); if (operation === 'doctor') return envelope(operation, { status: 'ready', data: { access_mode: 'paper' } }); if (operation === 'describe') return envelope(operation, { status: 'ready', data: { profile: { profile: input.profile, execution: { model_mode: 'enabled' }, model_contract: { provider: 'deepseek', model: 'deepseek-flash', release: 'DeepSeek-V4.1-Flash-1214', required: true, search_mode: 'provider_native_search' } }, access_mode: 'paper' } }); if (operation === 'run') return envelope(operation, { status: 'accepted' }); if (operation === 'status') return envelope(operation); if (operation === 'receipt') return receipt; if (operation === 'verify') return verification; throw new Error('Unexpected operation'); };
   const publish = async options => {
     published.push(options);
     const record = options.record;
@@ -242,6 +243,29 @@ test('preflight refuses a model-disabled description and missing protected model
   await assert.rejects(syncResearch({ env: { ...f.env, LLM_API_KEY: '' }, date: DATE, profile: PROFILE }, { invoke: f.invoke, publish: f.publish }), { code: 'MODEL_CONFIGURATION_REQUIRED' });
   assert.equal(f.calls.some(call => call.operation === 'run'), false); assert.equal(f.published.length, 0);
   assert.equal(JSON.parse(await readFile(f.stateFile, 'utf8')).runId, null);
+});
+
+test('a verified 1017 receipt cannot create a new publication or trigger replacement research', async t => {
+  const f = await setup(t, 'DeepSeek-V4.1-Flash-1017');
+  await assert.rejects(syncResearch({ env: f.env, date: DATE, runId: RUN },
+    { invoke: f.invoke, publish: f.publish }), { code: 'MODEL_REQUIRED' });
+  assert.equal(f.calls.some(call => call.operation === 'run'), false);
+  assert.equal(f.published.length, 0);
+  assert.equal(JSON.parse(await readFile(f.stateFile, 'utf8')).runId, RUN);
+});
+
+test('sync rejects a stale release before run and keeps the official API alias for new work', async t => {
+  const f = await setup(t);
+  const invoke = async (operation, ...args) => {
+    const result = await f.invoke(operation, ...args);
+    if (operation === 'describe') result.data.profile.model_contract.release = 'DeepSeek-V4.1-Flash-1017';
+    return result;
+  };
+  await assert.rejects(syncResearch({ env: f.env, date: DATE }, { invoke, publish: f.publish }), { code: 'MODEL_REQUIRED' });
+  const env = { ...f.env, LLM_MODEL: 'DeepSeek-V4.1-Flash-1214' };
+  await assert.rejects(syncResearch({ env, date: DATE }, { invoke: f.invoke, publish: f.publish }), { code: 'MODEL_CONFIGURATION_REQUIRED' });
+  assert.equal(f.calls.some(call => call.operation === 'run'), false);
+  assert.equal(f.published.length, 0);
 });
 
 test('actual nested Node CLI transport forwards only the fixed model environment to a synthetic interpreter', async t => {

@@ -8,7 +8,7 @@ function modelReceipt() {
   const receipt = result("receipt");
   receipt.summary.disclosures.model_mode = "enabled";
   receipt.summary.disclosures.model_required = true;
-  receipt.summary.model = { provider: "deepseek", model: "deepseek-flash", release: "DeepSeek-V4.1-Flash-1017",
+  receipt.summary.model = { provider: "deepseek", model: "deepseek-flash", release: "DeepSeek-V4.1-Flash-1214",
     required: true, response_ids: stages.map((_, index) => `fixture-response-${index}`), call_count: 5,
     required_stages: [...stages], stage_counts: Object.fromEntries(stages.map(stage => [stage, 1])), search_count: 14,
     search_mode: "provider_native_search", all_required_completed: true };
@@ -38,7 +38,7 @@ function marketReceipt(action = "watch") {
 test("required profile is explicit and cannot take provider, credential or model overrides", () => {
   assert.equal(validateRequest("run", { ...REQUEST, profile: REQUIRED_PROFILE }).profile, REQUIRED_PROFILE);
   assert.equal(validateRequest("describe", { profile: REQUIRED_PROFILE }).profile, REQUIRED_PROFILE);
-  for (const key of ["LLM_API_KEY", "TIGER_SEC_CONTACT", "model", "provider", "model_mode", "search", "env"]) {
+  for (const key of ["LLM_API_KEY", "TIGER_SEC_CONTACT", "model", "release", "provider", "model_mode", "search", "env"]) {
     assert.throws(() => validateRequest("run", { ...REQUEST, profile: REQUIRED_PROFILE, [key]: "override" }), { code: "INVALID_REQUEST" });
   }
 });
@@ -92,6 +92,14 @@ test("required startup environment is selected by the fixed profile and run oper
   assert.deepEqual(calls.map(call => call.envNames.includes("TIGER_SEC_CONTACT")), [true, false, false]);
 });
 
+test("historical Flash receipts retain their original release and still require complete proof", () => {
+  const receipt = modelReceipt();
+  receipt.summary.model.release = "DeepSeek-V4.1-Flash-1017";
+  assert.equal(validateEnvelope(receipt, "receipt", { run_id: RUN_ID }).summary.model.release, "DeepSeek-V4.1-Flash-1017");
+  receipt.summary.model.stage_counts[stages[0]] = 0;
+  assert.throws(() => validateEnvelope(receipt, "receipt", { run_id: RUN_ID }), { code: "RESULT_INVALID" });
+});
+
 test("required receipt accepts only completed, exact fixed model and complete unique stage proof", () => {
   const receipt = modelReceipt();
   assert.equal(validateEnvelope(receipt, "receipt", { run_id: RUN_ID }), receipt);
@@ -99,6 +107,9 @@ test("required receipt accepts only completed, exact fixed model and complete un
     row => { row.status = "completed_degraded"; },
     row => { delete row.summary.model; },
     row => { row.summary.model.model = "deepseek-reasoner"; },
+    row => { delete row.summary.model.release; },
+    row => { row.summary.model.release = "DeepSeek-V4.1-Flash-9999"; },
+    row => { row.summary.model.release = "deepseek-flash"; },
     row => { row.summary.model.all_required_completed = false; },
     row => { row.summary.model.response_ids[1] = row.summary.model.response_ids[0]; },
     row => { row.summary.model.stage_counts[stages[0]] = 0; },

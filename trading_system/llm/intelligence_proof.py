@@ -50,8 +50,9 @@ from ..tech_chain.fusion import TechChainFusionAgent, signals_to_bonus_map
 from ..tech_chain.risk_evidence import TARGET_CONTRACT as RISK_CONTRACT, risk_coverage
 from ..tech_chain.universe import TECH_SUBCHAINS, CHAIN_TOPICS, SECTOR_TOPICS
 from . import intelligence_required as semantic
-from .deepseek_required import (MODEL, RELEASE, SEARCH_MODE as NATIVE_SEARCH_MODE,
+from .deepseek_required import (MODEL, SEARCH_MODE as NATIVE_SEARCH_MODE,
     DeepSeekRequiredClient, sanitize_model_text, sanitize_model_value, sanitize_url, validate_schema)
+from .flash_release import release_for_counter
 from .model_budget import (CONTEXT_TOKENS, TokenBudgetError, budget_contract,
     frozen_budget_contract, chat_request_core, plan_request)
 from .required_schemas import (sentiment_schema, risk_schema, narrative_schema,
@@ -309,11 +310,13 @@ class _Replay:
             _fail(stage)
         self.call_ids.add(call_id)
         expected_body, estimate, ceiling = self.planner(stage)(payload, schema)
+        counter = self.model_budget_contract()
+        release = release_for_counter(counter["counter_id"])
         thinking = scene_config(KERNEL_SCENE_MAP[stage], self.scene_policy_path)["thinking"]
         mode, effort = thinking["type"], thinking.get("effort")
         metadata = {"thinking_mode": mode, "reasoning_effort": effort,
             "input_token_estimate": estimate, "output_ceiling": ceiling,
-            **{key: self.model_budget_contract()[key] for key in (
+            **{key: counter[key] for key in (
                 "policy_version", "registry_version", "tokenizer_sha256")}}
         body = request["request"]
         observed = bool(self.observation_contract)
@@ -339,7 +342,7 @@ class _Replay:
                 or request["endpoint"] != ("https://api.deepseek.com/beta/chat/completions" if tool_protocol
                                            else "https://api.deepseek.com/chat/completions")
                 or request["method"] != "POST" or request["provider"] != "deepseek"
-                or request["stage"] != stage or request["release"] != RELEASE
+                or request["stage"] != stage or request["release"] != release
                 or request.get("scene") != KERNEL_SCENE_MAP[stage]
                 or any(request.get(key) != value or proof.get(key) != value for key, value in metadata.items())
                 or body != expected_body or request["request_sha256"] != _hash(body)
@@ -351,7 +354,7 @@ class _Replay:
                 or proof["request_sha256"] != request["request_sha256"]
                 or proof["schema_sha256"] != request["schema_sha256"]
                 or proof["model"] != MODEL or proof["requested_model"] != MODEL
-                or proof["release"] != RELEASE or proof["finish_reason"] != ("tool_calls" if tool_protocol else "stop")
+                or proof["release"] != release or proof["finish_reason"] != ("tool_calls" if tool_protocol else "stop")
                 or proof["search_mode"] != NATIVE_SEARCH_MODE
                 or not re.fullmatch(r"[0-9a-f]{64}", proof["transport_response_sha256"])):
             _fail(stage)
@@ -1681,7 +1684,8 @@ def _partial_chat_request(request, stage, scene_policy_path, *, counter_contract
             or request["method"] != "POST" or request["endpoint"] != (
                 "https://api.deepseek.com/beta/chat/completions" if tool_protocol
                 else "https://api.deepseek.com/chat/completions")
-            or request["release"] != RELEASE or request["scene"] != KERNEL_SCENE_MAP[stage]
+            or request["release"] != release_for_counter(selected["counter_id"])
+            or request["scene"] != KERNEL_SCENE_MAP[stage]
             or request["request_sha256"] != _hash(body) or body != rebuilt
             or body.get("model") != MODEL or body.get("stream") is not False
             or ("response_format" in body if tool_protocol else body.get("response_format") != {"type": "json_object"})
@@ -1732,7 +1736,8 @@ def verify_partial_intelligence_model(run, admission, *, scene_policy_path=None,
                     if (proof["schema"] != schemas["call"] or proof["provider"] != "deepseek"
                             or proof["stage"] != stage or proof["call_id"] != request["call_id"]
                             or proof["model"] != MODEL or proof["requested_model"] != MODEL
-                            or proof["release"] != RELEASE or proof["finish_reason"] != (
+                            or proof["release"] != release_for_counter(replay.budget_contract["counter_id"])
+                            or proof["finish_reason"] != (
                                 "tool_calls" if request.get("clean_protocol") is not None else "stop")
                             or proof["scene"] != KERNEL_SCENE_MAP[stage]
                             or proof["request_sha256"] != request["request_sha256"]
@@ -1799,7 +1804,8 @@ def verify_intelligence_model(run, result, admission, *, scene_policy_path=None,
             work_proof(replay).assert_complete()
         if not all(replay.counts.values()):
             _fail()
-        summary = {"provider": "deepseek", "model": MODEL, "release": RELEASE, "required": True,
+        release = release_for_counter(replay.budget_contract["counter_id"])
+        summary = {"provider": "deepseek", "model": MODEL, "release": release, "required": True,
             "response_ids": replay.response_ids, "call_count": len(replay.response_ids),
             "required_stages": list(REQUIRED_MODEL_STAGES), "stage_counts": replay.counts,
             "search_count": len(replay.native_searches), "fetch_count": len(replay.native_fetches),

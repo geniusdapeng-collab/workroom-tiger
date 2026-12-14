@@ -75,6 +75,6 @@ def test_pinned_tokenizer_receipt_is_exact():
         "context_tokens": 1_048_576,
         "max_output_tokens": 393_216,
         "policy_version": "workloom.text-primary/v1",
-        "registry_version": "deepseek-flash/1048576x393216/provider-prompt-v2",
-        "counter_id": "deepseek-v41-flash1017/provider-prompt-v1",
+        "registry_version": "deepseek-flash/1048576x393216/provider-prompt-v3",
+        "counter_id": "deepseek-v41-flash1214/provider-prompt-v1",
     }

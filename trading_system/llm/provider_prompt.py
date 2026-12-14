@@ -14,13 +14,18 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
-ENCODER_PATH = Path(__file__).with_name("assets") / "deepseek-v41-flash1017-encoding.py"
-ENCODER_SHA256 = "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2"
-SOURCE_REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
-SOURCE_URL = ("https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/resolve/"
+ENCODER_PATH = Path(__file__).with_name("assets") / "deepseek-v41-flash1214-encoding.py"
+ENCODER_SHA256 = "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f"
+SOURCE_REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
+SOURCE_URL = ("https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/"
               + SOURCE_REVISION + "/encoding/encoding.py")
+FLASH1017_ENCODER_PATH = Path(__file__).with_name("assets") / "deepseek-v41-flash1017-encoding.py"
+FLASH1017_ENCODER_SHA256 = "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2"
+FLASH1017_SOURCE_REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
+FLASH1017_SOURCE_URL = ("https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/resolve/"
+              + FLASH1017_SOURCE_REVISION + "/encoding/encoding.py")
 SCHEMA_SOURCE_URL = ("https://github.com/deepseek-ai/deepseek-recipe/blob/"
                     "935817c66f5d6e64838f419692545f06787e485f/"
                     "deepseek-recipe/src/protocol/client_tools.rs")
@@ -29,13 +34,15 @@ _FIELDS = frozenset({"model", "messages", "stream", "response_format", "thinking
     "reasoning_effort", "temperature", "max_tokens", "tools", "tool_choice"})
 
 
-@lru_cache(maxsize=1)
-def _encoder():
-    raw = ENCODER_PATH.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != ENCODER_SHA256:
+@lru_cache(maxsize=2)
+def _encoder(replay_1017=False):
+    path, digest = ((FLASH1017_ENCODER_PATH, FLASH1017_ENCODER_SHA256)
+                    if replay_1017 else (ENCODER_PATH, ENCODER_SHA256))
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("Unverified provider formatter")
     module = ModuleType("tiger_pinned_deepseek_v41_encoder")
-    exec(compile(raw, str(ENCODER_PATH), "exec"), module.__dict__)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
     return module
 
 
@@ -44,9 +51,8 @@ def _plain_strings(value, depth=0):
         raise ValueError("Unsupported provider value depth")
     if isinstance(value, str):
         value.encode("utf-8", "strict")
-        # The reference string encoder recognizes added-token spellings.
-        # Arbitrary source text containing them needs special-range-aware
-        # encoding, which this admitted text-only protocol does not support.
+        # Preserve Tiger's existing text-only restrictions in both versions.
+        # The 1214 renderer separately tracks trusted template spans.
         if _CONTROL_SPELLING.search(value):
             raise ValueError("Unsupported literal provider control token")
     elif isinstance(value, dict):
@@ -154,7 +160,7 @@ def _messages(value):
     return result
 
 
-def render_prompt(request):
+def render_prompt(request, *, replay_1017=False):
     """Return the complete supported provider prompt, never an HTTP body."""
     if (not isinstance(request, dict) or set(request) - _FIELDS
             or request.get("model") != "deepseek-flash" or request.get("stream", False) is not False
@@ -216,8 +222,16 @@ def render_prompt(request):
             messages[0]["tools"] = normalized
         if response_format == {"type": "json_object"}:
             messages[0]["response_format"] = response_format
-    prompt = _encoder().encode_messages(messages,
+    encoder = _encoder(replay_1017)
+    prompt = encoder.encode_messages(messages,
         thinking_mode="thinking" if thinking else "chat", reasoning_effort=effort)
     if required:
-        prompt += "\n\n<｜DSML｜ calls>\n"
+        # Only the DSML marker in the forced tool prefix is a control token.
+        marker = encoder.dsml_token if replay_1017 else encoder._special(encoder.dsml_token)
+        prompt += "\n\n<" + marker + " calls>\n"
     return prompt
+
+
+def tokenize_prompt(prompt, tokenizer):
+    """Pass intact 1214 spans and the pinned fast backend to DeepSeek."""
+    return _encoder(False).tokenize_prompt(prompt, SimpleNamespace(backend_tokenizer=tokenizer))

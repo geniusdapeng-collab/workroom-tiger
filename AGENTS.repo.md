@@ -15,7 +15,7 @@
 
 - 对每个新的 AI 研究和官网更新任务，默认必须明确选择 `us-public-intelligence-paper-v2`；无需等操作者再次强调“真实模型”。同一操作者、同一 profile 的持续纸面账户使用固定可信 state-root，日常新任务只分配新逻辑幂等键，重连及重试保留原 root、请求和身份；切换 profile 或明确创建新隔离账户时才使用独立 root，不复制旧账户冒充迁移。该配置使用独立数值候选 frontier、来源合同、原文/附件、逐事件用途和逐目标证据包，不启用 `us-public-active-paper-v1` 板块代理或主线溢出实验，不降低数据、MRS/SHS/TSS 或风险门槛。此前三个 profile 保留其明确语义和历史兼容，disabled/passthrough 结果不能充当新研究完成。
 - 固定 `LLM_BACKEND=api`、`LLM_BASE_URL=https://api.deepseek.com`、`LLM_MODEL=deepseek-flash`，仅从可信启动环境读取非空 `LLM_API_KEY`。根 `.env.example` 只是模板，不会自动加载。真实 key 放在仓库外受保护文件，由操作者的可信启动器 export 后执行 CLI/MCP；不得写进请求 JSON、源码、报告、命令参数、日志或提交。
-- `deepseek-flash` 是官方 API 别名；2026-10-26 观察的官方映射为 `DeepSeek-V4.1-Flash-1017`，不是不可变快照 ID。不得造出带日期的 API ID，亦不得替换成 Pro、chat、reasoner 或本地模型。官方依据：[Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing/)。
+- 根据 [DeepSeek 官方更新日志](https://api-docs.deepseek.com/zh-cn/updates/)，2026-12-14 核对的 `deepseek-flash` 别名对应 `DeepSeek-V4.1-Flash-1214`。请求始终使用该别名，禁止将带日期的发布名当作 API ID，禁止替换为 Pro、chat、reasoner 或本地模型。旧回执按原运行冻结的版本核验，禁止改写。
 - 请求预算使用仓库内固定的官方 DeepSeek tokenizer；每次调用对完整序列化请求计 token，并自动申请 `min(393216, 1048576 - 输入 tokens)`，不得恢复 1200/1600/2000/16384 等固定输出小预算，也不得按字符数截断证据。
 - thinking 由 `governance/bundles/trading/model-policy.yml` 的场景策略决定：清洗和舆情抽取非思考；风险与板块叙事使用 high；最终多空判断使用 max。生成与独立证明必须绑定同一场景策略，不能由调用方或环境变量改写。
 - v2 采集允许可信 source registry 中已登记并启用的 DeepSeek 原生 Search/Fetch、可选 Brave/Tavily/Exa 发现源及 SEC/IR/宏观等一手来源，按候选与研究问题规划查询、抓取原文/附件，并在硬请求/Fetch/字节/轮次/时限预算内针对缺口再研究。新来源只能由可信启动配置登记；请求和网页无权更改端点、来源权限、凭据或交易池。可选搜索不是替代文本模型，五阶段语义仍由同一个 admitted DeepSeek 客户端完成。原 v1 保留 14 固定主题及原 collector 行为。Flash 的 Responses `web_search` 按官方矩阵会被忽略，不得将该参数当成搜索成功证据。依据：[Search & Fetch](https://api-docs.deepseek.com/guides/search/)、[Responses API](https://api-docs.deepseek.com/guides/responses_api/)。

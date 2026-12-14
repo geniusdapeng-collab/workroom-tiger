@@ -120,7 +120,7 @@
   function modelQualified(record) {
     const model = record?.model;
     return record?.modelMode === "enabled" && record.status === "completed"
-      && model?.provider === "deepseek" && model.model === "deepseek-flash" && model.release === "DeepSeek-V4.1-Flash-1017"
+      && model?.provider === "deepseek" && model.model === "deepseek-flash" && ["DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1017"].includes(model.release)
       && model.required === true && model.all_required_completed === true && positiveInteger(model.call_count)
       && Array.isArray(model.response_ids) && model.response_ids.length === model.call_count && model.response_ids.every(plainText)
       && new Set(model.response_ids).size === model.call_count

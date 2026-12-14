@@ -23,12 +23,13 @@ from ..tasks.contracts import UnitSpec, value_hash
 from ..tasks.context import complete_http_rejection_usage, verify_child_seal
 from ..tasks.store import WorkStore
 from . import intelligence_required as legacy
-from .deepseek_required import (MODEL, RELEASE, SEARCH_MODE, sanitize_model_text,
+from .deepseek_required import (MODEL, SEARCH_MODE, sanitize_model_text,
     sanitize_model_value, validate_schema)
 from .json_observation import (TOOL_CONTRACT, contract_schemas,
                                validate_reference_observation)
 from ..redline.model_diagnostics import validate_model_diagnostic
-from .model_budget import (COUNTER_ID, TokenBudgetError, chat_request_core,
+from .flash_release import release_for_counter
+from .model_budget import (COUNTER_ID, FLASH1017_COUNTER_ID, TokenBudgetError, chat_request_core,
                            frozen_budget_contract, plan_request)
 from .scene_policy import KERNEL_SCENE_MAP, ScenePolicyError, scene_config
 from .work_semantics import (annotation_payload, digest as semantic_hash, normalize_annotation,
@@ -90,10 +91,11 @@ class ResearchWorkProof:
         _same(replay.budget_contract, counter)
         if (replay.run.name != replay.admission["run_id"]
                 or replay.observation_contract != TOOL_CONTRACT
-                or counter["counter_id"] != COUNTER_ID
+                or counter["counter_id"] not in (COUNTER_ID, FLASH1017_COUNTER_ID)
                 or read_json(replay.run, "policy.json") != replay.policy
                 or digest(json_bytes(replay.policy)) != replay.admission["policy_sha256"]):
             _fail()
+        self.release = release_for_counter(counter["counter_id"])
         self.store = WorkStore.open(replay.run / "tasks", work_manifest(replay.admission))
         self.verified_units = set()
         self.document_hashes = {}
@@ -146,7 +148,7 @@ class ResearchWorkProof:
             "call_id": call_id, "stage": stage, "provider": "deepseek", "method": "POST",
             "endpoint": "https://api.deepseek.com/chat/completions", "request": body,
             "request_sha256": semantic_hash(body), "output_schema": arguments["schema"],
-            "schema_sha256": semantic_hash(arguments["schema"]), "release": RELEASE, **metadata}
+            "schema_sha256": semantic_hash(arguments["schema"]), "release": self.release, **metadata}
         expected["rejected_native_contract"] = self.policy["rejected_native_contract"]
         _same(request, expected, stage)
         if failed:
@@ -192,7 +194,7 @@ class ResearchWorkProof:
                 or proof["schema"] != schemas["call"]
                 or proof["response_observation_contract"] != replay.observation_contract
                 or proof["call_id"] != call_id or proof["stage"] != stage or proof["provider"] != "deepseek"
-                or proof["requested_model"] != MODEL or proof["model"] != MODEL or proof["release"] != RELEASE
+                or proof["requested_model"] != MODEL or proof["model"] != MODEL or proof["release"] != self.release
                 or proof["finish_reason"] != "stop" or proof["search_mode"] != SEARCH_MODE
                 or proof["request_sha256"] != expected["request_sha256"]
                 or proof["schema_sha256"] != expected["schema_sha256"]
