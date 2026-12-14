@@ -14,6 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from threading import Lock
 from types import ModuleType, SimpleNamespace
 
 ENCODER_PATH = Path(__file__).with_name("assets") / "deepseek-v41-flash1214-encoding.py"
@@ -34,8 +35,18 @@ _FIELDS = frozenset({"model", "messages", "stream", "response_format", "thinking
     "reasoning_effort", "temperature", "max_tokens", "tools", "tool_choice"})
 
 
-@lru_cache(maxsize=2)
+_ENCODER_LOCK = Lock()
+
+
 def _encoder(replay_1017=False):
+    # Concurrent lru_cache misses can execute the loader twice. The reference
+    # tokenizer accepts only _Prompt instances from its own module.
+    with _ENCODER_LOCK:
+        return _load_encoder(replay_1017)
+
+
+@lru_cache(maxsize=2)
+def _load_encoder(replay_1017):
     path, digest = ((FLASH1017_ENCODER_PATH, FLASH1017_ENCODER_SHA256)
                     if replay_1017 else (ENCODER_PATH, ENCODER_SHA256))
     raw = path.read_bytes()

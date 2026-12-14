@@ -270,9 +270,30 @@ def test_replay_counter_cannot_authorize_dispatch(counter):
             tokenizer_sha256=contract["tokenizer_sha256"])
 
 
+def test_1214_cold_start_shares_prompt_type_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from trading_system.llm import provider_prompt
+
+    provider_prompt._load_encoder.cache_clear()
+    gate = Barrier(8, timeout=10)
+    request = _strict_request()
+
+    def render_from_cold_start(_):
+        gate.wait()
+        return provider_prompt.render_prompt(request)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        prompts = list(pool.map(render_from_cold_start, range(8)))
+    assert len({type(prompt) for prompt in prompts}) == 1
+    assert provider_prompt._load_encoder.cache_info().misses == 1
+    tokenizer = budget._tokenizer()
+    assert all(len(provider_prompt.tokenize_prompt(prompt, tokenizer)) == 326 for prompt in prompts)
+
+
 def test_1214_encoder_tamper_rejects_even_when_1017_is_available(monkeypatch):
     from trading_system.llm import provider_prompt
-    provider_prompt._encoder.cache_clear()
+    provider_prompt._load_encoder.cache_clear()
     monkeypatch.setattr(provider_prompt, "ENCODER_PATH", provider_prompt.FLASH1017_ENCODER_PATH)
     with pytest.raises(budget.TokenBudgetError, match="COUNTER_UNVERIFIED"):
         budget.plan_request(_strict_request())
