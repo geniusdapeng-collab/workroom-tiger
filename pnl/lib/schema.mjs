@@ -34,11 +34,14 @@ const symbol = (value, path) => text(value, path, 20, /^[A-Z0-9][A-Z0-9.^=-]*$/)
 export const validKey = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/.test(value);
 const near = (a, b) => Math.abs(a - b) <= Math.max(0.02, Math.abs(b) * 1e-8);
 
+// This is the observed mapping of deepseek-flash. Sealed records retain their original release.
+export const CURRENT_MODEL_RELEASE = 'DeepSeek-V4.1-Flash-1214';
+const V2_RECORD_RELEASES = new Set([CURRENT_MODEL_RELEASE, 'DeepSeek-V4.1-Flash-1017']);
 export const MODEL_PROFILE = 'us-public-model-required-paper-v1';
 export const REQUIRED_MODEL_STAGES = Object.freeze(['clean.llm_semantic', 'tech.sentiment', 'tech.risk', 'sector.narrative', 'decision.debate']);
 export function validateModelEvidence(model) {
   shape(model, ['provider', 'model', 'release', 'required', 'response_ids', 'call_count', 'required_stages', 'stage_counts', 'search_count', 'search_mode', 'all_required_completed'], 'model');
-  if (model.provider !== 'deepseek' || model.model !== 'deepseek-flash' || model.release !== 'DeepSeek-V4.1-Flash-1017' || model.required !== true || model.all_required_completed !== true || model.search_mode !== 'provider_native_search') fail('A completed required DeepSeek model assessment is required', 'MODEL_REQUIRED');
+  if (model.provider !== 'deepseek' || model.model !== 'deepseek-flash' || !V2_RECORD_RELEASES.has(model.release) || model.required !== true || model.all_required_completed !== true || model.search_mode !== 'provider_native_search') fail('A completed required DeepSeek model assessment is required', 'MODEL_REQUIRED');
   list(model.required_stages, 'model.required_stages', REQUIRED_MODEL_STAGES.length);
   if (model.required_stages.length !== REQUIRED_MODEL_STAGES.length || new Set(model.required_stages).size !== REQUIRED_MODEL_STAGES.length || REQUIRED_MODEL_STAGES.some(stage => !model.required_stages.includes(stage))) fail('Every required semantic stage must be completed by the model', 'MODEL_REQUIRED');
   shape(model.stage_counts, REQUIRED_MODEL_STAGES, 'model.stage_counts');

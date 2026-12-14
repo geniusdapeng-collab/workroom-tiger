@@ -251,26 +251,24 @@ def policy_manifest(profile: str = PROFILE, *, scene_policy_path: Path | None = 
                                for stage, scene in KERNEL_SCENE_MAP.items()}
         except (OSError, ValueError, TypeError, AttributeError, YAMLError, ScenePolicyError) as exc:
             raise EvidenceInvalid("RESULT_INVALID", "Required model scene policy is missing or invalid") from exc
+        from .llm.flash_release import release_metadata
+        from .llm.model_budget import CONTEXT_TOKENS, MAX_OUTPUT_TOKENS, MODEL_ID
+        mapping = release_metadata(counter["counter_id"])
         value["model_contract"] = {
-            "provider": "deepseek", "model": "deepseek-flash",
-            "release": "DeepSeek-V4.1-Flash-1017", "required": True,
+            "provider": "deepseek", "model": MODEL_ID, "required": True,
+            **mapping,
             "thinking_mode": "scene-policy",
             "thinking_policy": thinking_policy,
-            "context_tokens": 1_048_576,
-            "max_output_tokens": 393_216,
+            "context_tokens": CONTEXT_TOKENS,
+            "max_output_tokens": MAX_OUTPUT_TOKENS,
             "tokenizer_sha256": counter["tokenizer_sha256"],
             "search_mode": "provider_native_search",
             "release_binding": "official-current-alias-mapping",
-            "model_mapping_url": "https://api-docs.deepseek.com/quick_start/pricing/",
             "search_documentation_url": "https://api-docs.deepseek.com/guides/search/",
-            "model_mapping_observed_date": "2026-10-26",
         }
         if counter["counter_id"] != LEGACY_COUNTER_ID:
-            from .llm.provider_prompt import ENCODER_SHA256, SOURCE_REVISION, SOURCE_URL
             value["model_contract"].update(counter_id=counter["counter_id"],
-                registry_version=counter["registry_version"], budget_policy_version=counter["policy_version"],
-                prompt_formatter_sha256=ENCODER_SHA256,
-                prompt_formatter_source_revision=SOURCE_REVISION, prompt_formatter_source_url=SOURCE_URL)
+                registry_version=counter["registry_version"], budget_policy_version=counter["policy_version"])
         if source_content_contract == SOURCE_CONTENT_CONTRACT:
             value["model_contract"]["source_content_contract"] = source_content_contract
         elif source_content_contract != LEGACY_SOURCE_CONTENT_CONTRACT:
@@ -289,7 +287,8 @@ def policy_manifest(profile: str = PROFILE, *, scene_policy_path: Path | None = 
             raise EvidenceInvalid("RESULT_INVALID", "Unknown risk evidence contract")
         value["limitations"][1] = "All five semantic stages require actual DeepSeek Flash calls; failure stops publication."
         value["limitations"] += [
-            "deepseek-flash is a provider alias observed as V4.1-Flash-1017, not an immutable version ID.",
+            f"{MODEL_ID} is a provider alias observed as {mapping['release'].removeprefix('DeepSeek-')}, "
+            "not an immutable version ID.",
             "Thinking is selected per semantic scene; deterministic extraction is non-thinking while risk, narrative and debate reasoning use explicit effort.",
             "Every request is tokenized with the pinned official DeepSeek tokenizer and receives the complete legal remaining output window.",
             "Search uses DeepSeek native Search API collected by this application, not Flash server-hosted web_search.",

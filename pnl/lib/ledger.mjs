@@ -1,7 +1,7 @@
 import { mkdir, open, readFile, readdir, unlink, link, lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { PnlError, canonical, digest, validateRecord, validateResearch } from './schema.mjs';
+import { CURRENT_MODEL_RELEASE, PnlError, canonical, digest, validateRecord, validateResearch } from './schema.mjs';
 
 const ZERO = '0'.repeat(64);
 const filename = sequence => `${String(sequence).padStart(12, '0')}.json`;
@@ -111,7 +111,10 @@ export class ResearchLedger extends Ledger {
   constructor(path) { super(path); this.validate = validateResearch; }
   append(input) {
     // Old immutable records remain readable. A historical retry cannot create a new entry.
-    if (!this.keys.has(input?.idempotencyKey) && (input?.schemaVersion !== 2 || input?.modelMode !== 'enabled')) return Promise.reject(new PnlError(422, 'MODEL_REQUIRED', 'New execution decisions require the verified DeepSeek model contract'));
+    if (!this.keys.has(input?.idempotencyKey) && (input?.schemaVersion !== 2 || input?.modelMode !== 'enabled'
+        || input?.model?.release !== CURRENT_MODEL_RELEASE)) {
+      return Promise.reject(new PnlError(422, 'MODEL_REQUIRED', 'New execution decisions require the current verified DeepSeek model contract'));
+    }
     return super.append(input);
   }
   checkOrder(record) {

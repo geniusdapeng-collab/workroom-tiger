@@ -40,12 +40,13 @@ def original_009():
 
 
 def test_original_009_complete_118_document_prompt_matches_saved_provider_count(original_009):
-    assert budget.count_json_tokens(original_009) == 850_560
+    assert budget.count_json_tokens(original_009, counter_id=budget.FLASH1017_COUNTER_ID) == 850_560
 
 
 def test_original_009_legal_remaining_window_does_not_repeat_the_400(original_009):
     request, count, ceiling = budget.plan_request(
-        {key: value for key, value in original_009.items() if key != "max_tokens"})
+        {key: value for key, value in original_009.items() if key != "max_tokens"},
+        counter_id=budget.FLASH1017_COUNTER_ID)
     assert (count, ceiling) == (850_560, 198_016)
     assert request["messages"] == original_009["messages"]
     assert request["tools"] == original_009["tools"]
@@ -85,7 +86,7 @@ def test_other_original_requests_match_their_own_provider_observations(
     value = value.get("value", value)
     request = value.get("request", value)
     assert hashlib.sha256(budget.canonical_json(request).encode()).hexdigest() == expected_sha256
-    assert budget.count_json_tokens(request) == expected_count
+    assert budget.count_json_tokens(request, counter_id=budget.FLASH1017_COUNTER_ID) == expected_count
     assert budget.count_json_tokens(request, counter_id=budget.LEGACY_COUNTER_ID) == legacy_count
     assert path.read_bytes() == raw
 
@@ -228,11 +229,90 @@ def test_policy_freezes_current_counter_and_preserves_legacy_policy_shape():
     assert current["counter_id"] == budget.COUNTER_ID
     assert current["registry_version"] == budget.REGISTRY_VERSION
     assert current["tokenizer_sha256"] == budget.TOKENIZER_SHA256
-    assert current["prompt_formatter_source_revision"] == "1bae0e1088993b9b82de08f59de5be5a34e42170"
+    assert current["prompt_formatter_source_revision"] == "1589ebaad349c28fa53ee02584ff0b48c1728522"
+    assert current["release"] == "DeepSeek-V4.1-Flash-1214"
+    historical = agent_runtime.policy_manifest(agent_runtime.INTELLIGENCE_PROFILE,
+        model_counter_id=budget.FLASH1017_COUNTER_ID)["model_contract"]
+    assert historical["release"] == "DeepSeek-V4.1-Flash-1017"
+    assert historical["prompt_formatter_source_revision"] == "1bae0e1088993b9b82de08f59de5be5a34e42170"
+    assert historical["registry_version"] == budget.FLASH1017_REGISTRY_VERSION
     legacy = agent_runtime.policy_manifest(agent_runtime.INTELLIGENCE_PROFILE,
         model_counter_id=budget.LEGACY_COUNTER_ID)["model_contract"]
     assert legacy["tokenizer_sha256"] == budget.LEGACY_TOKENIZER_SHA256
     assert "counter_id" not in legacy and "registry_version" not in legacy
+
+
+def test_flash1214_counts_literal_dsml_as_text_and_template_headers_as_special():
+    from trading_system.llm import provider_prompt
+    request = _request()
+    request["messages"] = [{"role": "user", "content": "｜DSML｜"}]
+    assert budget.count_json_tokens(request) == 32
+    assert budget.count_json_tokens(request, counter_id=budget.FLASH1017_COUNTER_ID) == 29
+    strict = _strict_request()
+    prompt = provider_prompt.render_prompt(strict)
+    start, end = prompt.special_spans[-1]
+    assert prompt[start:end] == "｜DSML｜" and prompt[end:] == " calls>\n"
+    assert budget.count_json_tokens(strict) == 326
+    assert budget.count_json_tokens(strict, counter_id=budget.FLASH1017_COUNTER_ID) == 326
+    with pytest.raises(TypeError):
+        provider_prompt.tokenize_prompt(str(prompt), budget._tokenizer())
+
+
+@pytest.mark.parametrize("counter", [budget.FLASH1017_COUNTER_ID, budget.LEGACY_COUNTER_ID])
+def test_replay_counter_cannot_authorize_dispatch(counter):
+    contract = budget.budget_contract(counter_id=counter)
+    assert budget.counter_for_registry(contract["registry_version"]) == counter
+    request, count, ceiling = budget.plan_request(_request(), counter_id=counter)
+    with pytest.raises(budget.TokenBudgetError, match="REQUEST_BUDGET_CHANGED"):
+        budget.verify_request_budget(request,
+            expected_request_sha256=hashlib.sha256(budget.canonical_json(request).encode()).hexdigest(),
+            input_tokens=count, output_ceiling=ceiling, registry_version=contract["registry_version"],
+            tokenizer_sha256=contract["tokenizer_sha256"])
+
+
+def test_1214_cold_start_shares_prompt_type_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from trading_system.llm import provider_prompt
+
+    provider_prompt._load_encoder.cache_clear()
+    gate = Barrier(8, timeout=10)
+    request = _strict_request()
+
+    def render_from_cold_start(_):
+        gate.wait()
+        return provider_prompt.render_prompt(request)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        prompts = list(pool.map(render_from_cold_start, range(8)))
+    assert len({type(prompt) for prompt in prompts}) == 1
+    assert provider_prompt._load_encoder.cache_info().misses == 1
+    tokenizer = budget._tokenizer()
+    assert all(len(provider_prompt.tokenize_prompt(prompt, tokenizer)) == 326 for prompt in prompts)
+
+
+def test_1214_encoder_tamper_rejects_even_when_1017_is_available(monkeypatch):
+    from trading_system.llm import provider_prompt
+    provider_prompt._load_encoder.cache_clear()
+    monkeypatch.setattr(provider_prompt, "ENCODER_PATH", provider_prompt.FLASH1017_ENCODER_PATH)
+    with pytest.raises(budget.TokenBudgetError, match="COUNTER_UNVERIFIED"):
+        budget.plan_request(_strict_request())
+    assert budget.count_json_tokens(_strict_request(), counter_id=budget.FLASH1017_COUNTER_ID) == 326
+
+
+def test_1214_assets_match_pinned_revision_and_shared_vocabulary():
+    from trading_system.llm import provider_prompt
+    folder = budget.TOKENIZER_PATH.parent
+    provenance = json.loads((folder / "deepseek-v41-flash1214-provenance.json").read_bytes())
+    assert provenance["source_revision"] == provider_prompt.SOURCE_REVISION
+    assert provenance["api_model"] == budget.MODEL_ID == "deepseek-flash"
+    assert provenance["observed_release"] == "DeepSeek-V4.1-Flash-1214"
+    assert {row["upstream_path"] for row in provenance["files"]} == {
+        "encoding/encoding.py", "tokenizer.json", "LICENSE"}
+    for row in provenance["files"]:
+        data = (folder / row["path"]).read_bytes()
+        assert len(data) == row["bytes"]
+        assert hashlib.sha256(data).hexdigest() == row["sha256"]
 
 
 def _identity_hook_client(hook, on_io):

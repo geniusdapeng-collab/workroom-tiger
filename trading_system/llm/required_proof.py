@@ -28,10 +28,11 @@ from .company_evidence import (
 from .sec_identity import (SEC_COMPANY_CONTRACT, SEC_VERIFY_METHOD, confirm_filings,
                            sec_verification_input)
 from .deepseek_required import (
-    MODEL, RELEASE, SEARCH_MODE, retryable_search_failure, sanitize_model_text,
+    MODEL, SEARCH_MODE, retryable_search_failure, sanitize_model_text,
     sanitize_model_value, sanitize_url, validate_schema,
     DeepSeekRequiredClient,
 )
+from .flash_release import release_for_counter
 from .model_budget import (
     CONTEXT_TOKENS,
     POLICY_VERSION,
@@ -153,6 +154,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
         _fail()
     counter_contract = frozen_budget_contract(read_bytes(
         run, "source/trading_system/llm/model_budget.py"))
+    release = release_for_counter(counter_contract["counter_id"])
     assessment = {"run_date": run_date, "market_timezone": market_timezone}
     events = [strict_json(line) for line in read_bytes(run, "events.jsonl").splitlines()]
     by_stage = {row["stage"]: row for row in events if row["kind"] == "end"}
@@ -424,7 +426,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
             if (request["endpoint"] != "https://api.deepseek.com/chat/completions"
                     or request["schema"] != "tiger.deepseek-request.v1"
                     or proof["schema"] != "tiger.deepseek-call.v1"
-                    or request["release"] != RELEASE or body["model"] != MODEL
+                    or request["release"] != release or body["model"] != MODEL
                     or request.get("scene") != KERNEL_SCENE_MAP[stage]
                     or request.get("thinking_mode") != thinking_mode
                     or request.get("reasoning_effort") != reasoning_effort
@@ -448,7 +450,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
                     or request["schema_sha256"] != _hash(expected_schema)
                     or proof["schema_sha256"] != request["schema_sha256"]
                     or proof["model"] != MODEL or proof["requested_model"] != MODEL
-                    or proof["release"] != RELEASE or proof["finish_reason"] != "stop"
+                    or proof["release"] != release or proof["finish_reason"] != "stop"
                     or proof["search_mode"] != SEARCH_MODE or body != expected_body):
                 _fail()
             response = proof["response"]
@@ -598,7 +600,7 @@ def _verify(run, result, admission, *, scene_policy_path=None, source_content_co
             or fusion["alerts"] != semantic_values["tech.risk"]
             or sector["narrative"] != semantic_values["sector.narrative"]["narrative"]):
         _fail()
-    summary = {"provider": "deepseek", "model": MODEL, "release": RELEASE,
+    summary = {"provider": "deepseek", "model": MODEL, "release": release,
         "required": True, "response_ids": response_ids, "call_count": len(response_ids),
         "required_stages": list(REQUIRED_MODEL_STAGES), "stage_counts": counts,
         "search_count": len(searches), "search_mode": SEARCH_MODE, "all_required_completed": True}

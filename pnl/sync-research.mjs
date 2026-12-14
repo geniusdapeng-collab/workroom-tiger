@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exitCode, parseJson, runtimeEnvironment, safeEvidencePath, sanitizeMessage, validateEnvelope, validateRequest } from '../bundles/trading/capabilities/workflow-client.mjs';
-import { canonical, MODEL_PROFILE, validateResearch } from './lib/schema.mjs';
+import { canonical, CURRENT_MODEL_RELEASE, MODEL_PROFILE, validateResearch } from './lib/schema.mjs';
 import { isCliEntry } from './lib/cli.mjs';
 import { PublicationHttpError, publicationReceiptMatches, publishRecord } from './publish.mjs';
 
@@ -193,6 +193,7 @@ export async function buildResearch({ receipt, verification, stateRoot, profile,
   const summary = receipt.summary; const disclosures = summary?.disclosures;
   if (!summary || canonical(summary) !== canonical(raw.summary)) error('EVIDENCE_INVALID', 'Displayed summary differs from the hash-bound original receipt');
   if (disclosures?.synthetic !== false || disclosures.execution_mode !== 'paper' || disclosures.model_mode !== 'enabled' || disclosures.model_required !== true) error('MODEL_REQUIRED', 'A genuine required model assessment is mandatory; disabled and passthrough runs cannot be published');
+  if (summary.model?.release !== CURRENT_MODEL_RELEASE) error('MODEL_REQUIRED', 'The verified receipt must use the current DeepSeek release');
   if (!Array.isArray(summary.picks) || !Array.isArray(summary.watchlist)) error('EVIDENCE_INVALID', 'Verified research recommendations are missing');
   const stamp = Date.parse(raw.sealed_at_utc);
   if (!Number.isFinite(stamp)) error('EVIDENCE_INVALID', 'Verified completion timestamp is missing');
@@ -257,7 +258,7 @@ export async function syncResearch({ env = process.env, date = marketDate(), pro
         const description = await call('describe', { profile });
         if (!description.operation_ok || description.data?.profile?.profile !== profile || description.data?.access_mode !== 'paper') error('PROFILE_NOT_AVAILABLE', 'Controlled Tiger describe did not match the reviewed profile');
         const modelContract = description.data.profile.model_contract;
-        if (description.data.profile.execution?.model_mode !== 'enabled' || modelContract?.required !== true || modelContract.provider !== 'deepseek' || modelContract.model !== 'deepseek-flash' || modelContract.release !== 'DeepSeek-V4.1-Flash-1017' || modelContract.search_mode !== 'provider_native_search') error('MODEL_REQUIRED', 'Controlled Tiger describe did not advertise the exact required DeepSeek policy');
+        if (description.data.profile.execution?.model_mode !== 'enabled' || modelContract?.required !== true || modelContract.provider !== 'deepseek' || modelContract.model !== 'deepseek-flash' || modelContract.release !== CURRENT_MODEL_RELEASE || modelContract.search_mode !== 'provider_native_search') error('MODEL_REQUIRED', 'Controlled Tiger describe did not advertise the exact required DeepSeek policy');
       }
       if (!state.runId) {
         if (env.LLM_BACKEND !== 'api' || env.LLM_BASE_URL !== 'https://api.deepseek.com' || env.LLM_MODEL !== 'deepseek-flash' || typeof env.LLM_API_KEY !== 'string' || !env.LLM_API_KEY.length || env.LLM_API_KEY.length > 4096 || /[^\x21-\x7e]/.test(env.LLM_API_KEY)) error('MODEL_CONFIGURATION_REQUIRED', 'Load the protected fixed DeepSeek configuration before starting a new run');

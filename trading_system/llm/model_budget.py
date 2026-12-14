@@ -1,8 +1,7 @@
 """Versioned complete-prompt DeepSeek Flash admission and historical replay.
 
 Current requests use the pinned V4.1 reference formatter and tokenizer. The
-historical HTTP-JSON counter remains explicit and read-only for old evidence;
-it cannot silently authorize a new request. Provider usage is still the
+1017 and historical HTTP-JSON counters are for replay only. Provider usage is still the
 accounting authority, distinct from this versioned pre-dispatch calculation.
 """
 from __future__ import annotations
@@ -20,11 +19,17 @@ CONTEXT_TOKENS = 1_048_576
 MAX_OUTPUT_TOKENS = 393_216
 LEGACY_TOKENIZER_SHA256 = "89085f12ef79460ac5f66d1119325ddfc694b4ab209d80bbd81d35f081dc9614"
 TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+# Both official tokenizer files have the same SHA-256. Keep the 1017 replay
+# digest independent of any future changes to the current tokenizer.
+FLASH1017_TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
 POLICY_VERSION = "workloom.text-primary/v1"
 LEGACY_REGISTRY_VERSION = "deepseek-flash/1048576x393216/v1"
-REGISTRY_VERSION = "deepseek-flash/1048576x393216/provider-prompt-v2"
+FLASH1017_REGISTRY_VERSION = "deepseek-flash/1048576x393216/provider-prompt-v2"
+REGISTRY_VERSION = "deepseek-flash/1048576x393216/provider-prompt-v3"
 LEGACY_COUNTER_ID = "canonical-http-json/v1"
-COUNTER_ID = "deepseek-v41-flash1017/provider-prompt-v1"
+FLASH1017_COUNTER_ID = "deepseek-v41-flash1017/provider-prompt-v1"
+COUNTER_ID = "deepseek-v41-flash1214/provider-prompt-v1"
+FLASH1017_MODEL_BUDGET_SHA256 = "17c466a10dabeb3d63c3df2bf7baf66b4d886ea76c034c0e520609c4dd4ef0b5"
 LEGACY_TOKENIZER_PATH = Path(__file__).with_name("assets") / "deepseek-v4-tokenizer.json"
 TOKENIZER_PATH = Path(__file__).with_name("assets") / "deepseek-v41-flash1017-tokenizer.json"
 LEGACY_MODEL_BUDGET_SOURCE_HASHES = frozenset({
@@ -58,6 +63,8 @@ def canonical_json(value: object) -> str:
 def budget_contract(*, counter_id: str = COUNTER_ID) -> dict[str, str]:
     if counter_id == COUNTER_ID:
         registry, tokenizer = REGISTRY_VERSION, TOKENIZER_SHA256
+    elif counter_id == FLASH1017_COUNTER_ID:
+        registry, tokenizer = FLASH1017_REGISTRY_VERSION, FLASH1017_TOKENIZER_SHA256
     elif counter_id == LEGACY_COUNTER_ID:
         registry, tokenizer = LEGACY_REGISTRY_VERSION, LEGACY_TOKENIZER_SHA256
     else:
@@ -69,6 +76,8 @@ def budget_contract(*, counter_id: str = COUNTER_ID) -> dict[str, str]:
 def counter_for_registry(registry_version: str) -> str:
     if registry_version == REGISTRY_VERSION:
         return COUNTER_ID
+    if registry_version == FLASH1017_REGISTRY_VERSION:
+        return FLASH1017_COUNTER_ID
     if registry_version == LEGACY_REGISTRY_VERSION:
         return LEGACY_COUNTER_ID
     raise TokenBudgetError("COUNTER_UNVERIFIED")
@@ -79,6 +88,8 @@ def frozen_budget_contract(source: bytes) -> dict[str, str]:
     if not isinstance(source, bytes):
         raise TokenBudgetError("COUNTER_UNVERIFIED")
     observed = hashlib.sha256(source).hexdigest()
+    if observed == FLASH1017_MODEL_BUDGET_SHA256:
+        return budget_contract(counter_id=FLASH1017_COUNTER_ID)
     if observed in LEGACY_MODEL_BUDGET_SOURCE_HASHES:
         return budget_contract(counter_id=LEGACY_COUNTER_ID)
     try:
@@ -90,7 +101,7 @@ def frozen_budget_contract(source: bytes) -> dict[str, str]:
     return budget_contract()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _tokenizer(counter_id: str = COUNTER_ID) -> Tokenizer:
     metadata = budget_contract(counter_id=counter_id)
     path = LEGACY_TOKENIZER_PATH if counter_id == LEGACY_COUNTER_ID else TOKENIZER_PATH
@@ -114,15 +125,17 @@ def count_json_tokens(value: object, *, counter_id: str = COUNTER_ID) -> int:
     """
     text = canonical_json(value)
     tokenizer = _tokenizer(counter_id)
-    if counter_id == COUNTER_ID:
-        from .provider_prompt import render_prompt
+    if counter_id != LEGACY_COUNTER_ID:
+        from .provider_prompt import render_prompt, tokenize_prompt
 
         try:
-            text = render_prompt(value)
+            text = render_prompt(value, replay_1017=counter_id == FLASH1017_COUNTER_ID)
         except (OSError, UnicodeError, ValueError, TypeError, KeyError, IndexError,
                 AssertionError, RecursionError):
             raise TokenBudgetError("COUNTER_UNVERIFIED") from None
     try:
+        if counter_id == COUNTER_ID:
+            return len(tokenize_prompt(text, tokenizer))
         return len(tokenizer.encode(text, add_special_tokens=counter_id == LEGACY_COUNTER_ID).ids)
     except Exception:
         raise TokenBudgetError("TOKENIZER_ENCODE_FAILED") from None
@@ -257,7 +270,7 @@ def verify_request_budget(request: dict[str, Any], *, expected_request_sha256: s
     """
     counter_id = counter_for_registry(registry_version)
     metadata = budget_contract(counter_id=counter_id)
-    if (metadata["tokenizer_sha256"] != tokenizer_sha256
+    if (counter_id != COUNTER_ID or metadata["tokenizer_sha256"] != tokenizer_sha256
             or not isinstance(request, dict)
             or hashlib.sha256(canonical_json(request).encode("utf-8")).hexdigest()
                 != expected_request_sha256):

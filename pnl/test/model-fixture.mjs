@@ -5,7 +5,7 @@ export const MODEL_PROFILE = 'us-public-model-required-paper-v1';
 export const MODEL_STAGES = ['clean.llm_semantic', 'tech.sentiment', 'tech.risk', 'sector.narrative', 'decision.debate'];
 export function modelFixture() {
   return {
-    provider: 'deepseek', model: 'deepseek-flash', release: 'DeepSeek-V4.1-Flash-1017', required: true,
+    provider: 'deepseek', model: 'deepseek-flash', release: 'DeepSeek-V4.1-Flash-1214', required: true,
     response_ids: MODEL_STAGES.map((_, index) => `test-only-model-response-${index}`),
     call_count: MODEL_STAGES.length, required_stages: [...MODEL_STAGES],
     stage_counts: Object.fromEntries(MODEL_STAGES.map(stage => [stage, 1])),

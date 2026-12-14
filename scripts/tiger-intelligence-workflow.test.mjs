@@ -13,7 +13,7 @@ function receipt() {
   row.summary.disclosures.intelligence = { contract: "tiger.intelligence-acquisition.v2",
     bundle: { bundle_id: "bundle_" + "a".repeat(32), manifest_sha256: "b".repeat(64),
       usage: { requests: 27 }, state: "partial", missing_required: ["cell_fixture"] } };
-  row.summary.model = { provider: "deepseek", model: "deepseek-flash", release: "DeepSeek-V4.1-Flash-1017",
+  row.summary.model = { provider: "deepseek", model: "deepseek-flash", release: "DeepSeek-V4.1-Flash-1214",
     required: true, response_ids: stages.map((_, index) => `fixture-model-${index}`), call_count: 5,
     required_stages: stages, stage_counts: Object.fromEntries(stages.map(stage => [stage, 1])),
     search_count: 7, fetch_count: 0, search_mode: "intelligence_source_registry", all_required_completed: true,
@@ -29,8 +29,21 @@ test("v2 controlled profile reaches CLI/MCP schema without request-level source 
   assert.match(INSTRUCTIONS, /us-public-intelligence-paper-v2/u);
   const tool = toolDefinitions("paper").find(row => row.name === "tiger_workflow_run");
   assert.ok(tool.inputSchema.properties.profile.enum.includes(INTELLIGENCE_PROFILE));
-  for (const field of ["sources", "registry", "archive_root", "frontier", "model", "skip", "limits", "env"]) {
+  for (const field of ["sources", "registry", "archive_root", "frontier", "model", "release", "skip", "limits", "env"]) {
     assert.throws(() => validateRequest("run", { ...REQUEST, profile: INTELLIGENCE_PROFILE, [field]: {} }), { code: "INVALID_REQUEST" });
+  }
+});
+
+test("readonly MCP returns the sealed release for historical and current intelligence receipts", async t => {
+  const tool = toolDefinitions("readonly").find(row => row.name === "tiger_workflow_receipt");
+  const releases = ["DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1017"];
+  assert.deepEqual(tool.outputSchema.properties.summary.properties.model.properties.release.enum, releases);
+  for (const release of releases) {
+    const expected = receipt();
+    expected.summary.model.release = release;
+    const fixture = await runnerFixture(t, `send(${JSON.stringify(expected)});`);
+    const actual = await invokeWorkflow("receipt", { run_id: RUN_ID }, { ...fixture.options, mode: "readonly" });
+    assert.deepEqual(actual, expected);
   }
 });
 
@@ -49,6 +62,7 @@ for (const [name, change] of [
   ["arbitrary manifest", row => { row.summary.disclosures.intelligence.bundle.manifest_sha256 = "unverified"; }],
   ["absent required model stage", row => { row.summary.model.stage_counts["tech.risk"] = 0; }],
   ["degraded model result", row => { row.status = "completed_degraded"; }],
+  ["unknown Flash release", row => { row.summary.model.release = "DeepSeek-V4.1-Flash-9999"; }],
   ["unknown model override", row => { row.summary.model.model = "another-model"; }],
 ]) {
   test(`v2 receipt rejects ${name}`, () => {

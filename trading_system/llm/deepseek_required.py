@@ -1,6 +1,6 @@
 """Fail-closed DeepSeek Flash transport with keyless, stage-bound evidence.
 
-``deepseek-flash`` is the API ID currently documented as V4.1-Flash-1017;
+``deepseek-flash`` is the API ID currently documented as V4.1-Flash-1214;
 it is not an immutable snapshot ID. Search is the provider's native Search
 API, not the Responses ``web_search`` tool (which Flash ignores).
 No raw response body, authorization header or unsafe source URL is persisted.
@@ -26,6 +26,7 @@ import requests
 
 from ..redline import LLMUnavailable
 from ..redline.model_diagnostics import RequiredModelUnavailable, validate_model_diagnostic
+from .flash_release import RELEASE
 from .model_budget import (
     CONTEXT_TOKENS,
     MAX_OUTPUT_TOKENS,
@@ -47,7 +48,6 @@ from .scene_policy import (
 )
 
 BASE_URL = "https://api.deepseek.com"
-RELEASE = "DeepSeek-V4.1-Flash-1017"
 SEARCH_MODE = "provider_native_search"
 THINKING_MODE = "scene-policy"
 SEARCH_FETCH_MAX_BYTES = 1024 * 1024
